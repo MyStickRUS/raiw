@@ -2265,6 +2265,22 @@ class TestC2paCloudManifest:
         assert any("Durable Content Credentials" in w for w in r.watermarks)
         assert any(s.name == "c2pa_cloud" for s in r.signals)
 
+    def test_strip_cloud_manifest_from_jpeg_preserves_pixels(self, tmp_path: Path):
+        from remove_ai_watermarks.metadata import c2pa_cloud_manifest
+
+        source = tmp_path / "source.jpg"
+        output = tmp_path / "clean.jpg"
+        with Image.open(self._cloud_png(tmp_path)) as fixture:
+            xmp = fixture.info["XML:com.adobe.xmp"].encode("utf-8")
+        Image.effect_noise((32, 32), 32).convert("RGB").save(source, quality=83, xmp=xmp)
+        assert c2pa_cloud_manifest(source) is not None
+
+        remove_ai_metadata(source, output)
+
+        assert c2pa_cloud_manifest(output) is None
+        with Image.open(source) as before, Image.open(output) as after:
+            assert before.tobytes() == after.tobytes()
+
 
 def test_remove_all_bypasses_lossless_jpeg(tmp_path, monkeypatch):
     # keep_standard=False (--remove-all) must NOT take the AI-only lossless JPEG path,

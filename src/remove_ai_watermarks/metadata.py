@@ -1801,13 +1801,14 @@ def _jpeg_app_carries_ai(marker: int, payload: bytes) -> bool:
     # C2PA / JUMBF manifest (APP11).
     if marker == 0xEB and (c2pa_marker_in(payload) or b"jumb" in payload[:256].lower()):
         return True
-    # AI XMP packet (APP1): C2PA, a China-AIGC token, or an IPTC digitalSourceType /
+    # AI XMP packet (APP1): C2PA or its cloud reference, a China-AIGC token, or an IPTC digitalSourceType /
     # 2025.1 AI-disclosure marker (which live in XMP, not only the APP13 IIM record).
     if (
         marker == 0xE1
         and payload.startswith(b"http://ns.adobe.com/xap/")
         and (
             c2pa_marker_in(payload)
+            or c2pa_cloud_manifest_in(payload) is not None
             or any(m in payload for m in AIGC_MARKERS)
             or any(m in payload for m in IPTC_AI_MARKERS)
             or any(m in payload for m in IPTC_AI_FIELD_MARKERS)

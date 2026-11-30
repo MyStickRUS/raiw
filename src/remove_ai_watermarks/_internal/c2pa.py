@@ -9,6 +9,7 @@ import logging
 import re
 import struct
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -33,7 +34,7 @@ from remove_ai_watermarks._internal.constants import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
     from typing import BinaryIO
 
 _C2paContext: Any = None
@@ -45,6 +46,7 @@ with contextlib.suppress(Exception):
     from c2pa import Reader as _C2paReader  # pyright: ignore[reportMissingTypeStubs]
 
 _C2PA_READER_AVAILABLE = _C2paReader is not None and _C2paContext is not None
+_FETCH_REMOTE_MANIFESTS = ContextVar("fetch_c2pa_remote_manifests", default=True)
 # Preserve the SDK's bundled certificate profile explicitly: c2pa-rs 0.91.0
 # clears its default EKUs when applying empty trust settings. No trust anchors
 # or certificate allowlist are installed. See docs/module-internals.md, C2PA.
@@ -107,7 +109,17 @@ def reader_available() -> bool:
     return _C2PA_READER_AVAILABLE
 
 
-def _manifest_json_uncached(path: str, *, strict: bool = False) -> str | None:
+@contextlib.contextmanager
+def local_manifest_reads() -> Iterator[None]:
+    """Inspect local credentials without following URLs from uploaded assets."""
+    token = _FETCH_REMOTE_MANIFESTS.set(False)
+    try:
+        yield
+    finally:
+        _FETCH_REMOTE_MANIFESTS.reset(token)
+
+
+def _manifest_json_uncached(path: str, *, strict: bool = False, fetch_remote: bool = True) -> str | None:
     """The manifest store as JSON, or None when this file has no readable manifest.
 
     Two outcomes are routine and stay at debug: a file with no manifest (``try_create``
@@ -119,7 +131,11 @@ def _manifest_json_uncached(path: str, *, strict: bool = False) -> str | None:
     """
     with contextlib.ExitStack() as resources:
         try:
-            context = resources.enter_context(_C2paContext.from_dict({"trust": {"trust_config": _C2PA_ALLOWED_EKUS}}))
+            context = resources.enter_context(
+                _C2paContext.from_dict(
+                    {"trust": {"trust_config": _C2PA_ALLOWED_EKUS}, "verify": {"remote_manifest_fetch": fetch_remote}}
+                )
+            )
             reader = _C2paReader.try_create(path, context=context)
         except _C2paError.NotSupported as error:
             logger.debug("C2PA reader does not support %s: %s", path, error)
@@ -144,8 +160,8 @@ def _manifest_json_uncached(path: str, *, strict: bool = False) -> str | None:
 
 
 @functools.lru_cache(maxsize=8)
-def _manifest_json_cached(path: str, _mtime_ns: int, *, strict: bool = False) -> str | None:
-    return _manifest_json_uncached(path, strict=strict)
+def _manifest_json_cached(path: str, _mtime_ns: int, *, strict: bool, fetch_remote: bool) -> str | None:
+    return _manifest_json_uncached(path, strict=strict, fetch_remote=fetch_remote)
 
 
 def read_manifest_store_json(image_path: Path, *, strict: bool = False) -> str | None:
@@ -157,11 +173,12 @@ def read_manifest_store_json(image_path: Path, *, strict: bool = False) -> str |
     if not reader_available():
         return None
     path = str(image_path)
+    fetch_remote = _FETCH_REMOTE_MANIFESTS.get()
     try:
         mtime_ns = image_path.stat().st_mtime_ns
     except OSError:
-        return _manifest_json_uncached(path, strict=strict)
-    return _manifest_json_cached(path, mtime_ns, strict=strict)
+        return _manifest_json_uncached(path, strict=strict, fetch_remote=fetch_remote)
+    return _manifest_json_cached(path, mtime_ns, strict=strict, fetch_remote=fetch_remote)
 
 
 def _find_c2pa_chunk(path: Path) -> _PngChunk | None:
@@ -1095,7 +1112,7 @@ def _extract_c2pa_info_impl(image_path: Path) -> dict[str, Any]:
 
 
 @functools.lru_cache(maxsize=4)
-def _extract_c2pa_info_cached(path_str: str, _mtime_ns: int, _size: int, _reader: bool) -> dict[str, Any]:
+def _extract_c2pa_info_cached(path_str: str, _mtime_ns: int, _size: int, _reader: bool, _fetch_remote: bool) -> dict[str, Any]:
     """Cache shim: every argument after the path is key-only.
 
     ``_reader`` is in the key because the answer genuinely depends on it -- with the
@@ -1119,7 +1136,9 @@ def extract_c2pa_info(image_path: Path) -> dict[str, Any]:
     except OSError:
         # No stat (a pipe, or a race): read uncached rather than fail.
         return _extract_c2pa_info_impl(image_path)
-    cached = _extract_c2pa_info_cached(str(image_path), stat.st_mtime_ns, stat.st_size, _C2PA_READER_AVAILABLE)
+    cached = _extract_c2pa_info_cached(
+        str(image_path), stat.st_mtime_ns, stat.st_size, _C2PA_READER_AVAILABLE, _FETCH_REMOTE_MANIFESTS.get()
+    )
     # Deep-ish copy: values are scalars plus a few lists, and a caller mutating one of
     # those lists would otherwise poison every later reader of the same file.
     return {key: list(cast("list[Any]", value)) if isinstance(value, list) else value for key, value in cached.items()}
