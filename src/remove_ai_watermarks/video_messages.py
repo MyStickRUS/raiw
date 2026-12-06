@@ -4,6 +4,9 @@ The expected encoder message must be supplied independently of decoding the
 input. These APIs do not classify AI origin or detect arbitrary unknown marks.
 """
 
+# The timestamped encoder reuses the sibling video modules' private helpers.
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import logging
@@ -61,6 +64,9 @@ def _scope_for_scheme(scheme: VideoMessageScheme) -> tuple[str, ...]:
     )
 
 
+# These muxers cannot carry the source clock: AVI stores no per-frame times and FLV
+# wraps the negative decode times of a copied clock. They keep a constant rate.
+_CONSTANT_RATE_SUFFIXES = frozenset({".avi", ".flv"})
 _CODEC_MIN_PSNR_DB = 25.0
 _CODEC_MIN_SSIM = 0.75
 _VAE_MIN_PSNR_DB = 18.0
@@ -200,6 +206,12 @@ def _bits_to_hex(bits: NDArray[Any]) -> str:
     return bytes(packed).hex()
 
 
+def _clipped_sigmoid(values: Any) -> NDArray[Any]:
+    import numpy as np
+
+    return 1.0 / (1.0 + np.exp(-np.clip(np.asarray(values, dtype=np.float64), -40.0, 40.0)))
+
+
 def detect_video_watermark_presence(
     source: str | Path,
     *,
@@ -216,7 +228,8 @@ def detect_video_watermark_presence(
     digest = sha256_file(path)
     num_bits = SCHEME_MESSAGE_BITS[scheme]
     caveats = (
-        f"Blind {scheme} presence check combines channel-0 probability and {num_bits}-bit cross-frame stability.",
+        f"Blind {scheme} presence check combines channel-0 probability, "
+        f"{num_bits}-bit logit margin, and cross-frame stability.",
         "Covers only the pinned public model family; proprietary provider keys or SynthID remain unverified.",
     )
     if not is_available():
@@ -234,23 +247,33 @@ def detect_video_watermark_presence(
     model = load_detector(scheme)
     total_frames = 0
     prob_sum = 0.0
+    bit_conf_sum = 0.0
     logit_sum = np.zeros(num_bits, dtype=np.float64)
     sign_sum = np.zeros(num_bits, dtype=np.float64)
     with closing(_video_batches(path)) as batches:
         for frames in batches:
             pres, msg = decode_presence_and_logits(model, frames)
-            pres64 = np.clip(pres.astype(np.float64), -40.0, 40.0)
-            probs = 1.0 / (1.0 + np.exp(-pres64))
-            prob_sum += float(np.sum(probs))
+            prob_sum += float(np.sum(_clipped_sigmoid(pres)))
             msg64 = msg.astype(np.float64)
+            bit_conf_sum += float(np.sum(_clipped_sigmoid(np.abs(msg64))))
             logit_sum += np.sum(msg64, axis=0)
             sign_sum += np.sum(np.where(msg64 >= 0.0, 1.0, -1.0), axis=0)
             total_frames += len(frames)
     if sha256_file(path) != digest:
         raise RuntimeError("Video source changed during presence inspection")
-    mean_prob = prob_sum / max(total_frames, 1)
-    consistency = float(np.mean(np.abs(sign_sum / max(total_frames, 1))))
-    detected = (mean_prob >= 0.70 and consistency >= 0.65) if total_frames >= 4 else (mean_prob >= 0.85)
+    denom = max(total_frames, 1)
+    ch0_mean_prob = prob_sum / denom
+    mean_bit_conf = bit_conf_sum / (denom * num_bits)
+    agg_abs_logit = float(np.mean(np.abs(logit_sum / denom)))
+    margin_prob = float(_clipped_sigmoid((agg_abs_logit - 2.0) * 2.0))
+    mean_prob = max(ch0_mean_prob, margin_prob)
+    consistency = float(np.mean(np.abs(sign_sum / denom)))
+    if total_frames >= 4:
+        detected = (ch0_mean_prob >= 0.70 and consistency >= 0.65) or (
+            agg_abs_logit >= 2.2 and mean_bit_conf >= 0.85 and consistency >= 0.85
+        )
+    else:
+        detected = ch0_mean_prob >= 0.85 or (agg_abs_logit >= 3.0 and mean_bit_conf >= 0.90)
     recovered_hex = _bits_to_hex(logit_sum > 0.0) if detected else None
     return VideoWatermarkPresenceReport(
         path,
@@ -292,10 +315,88 @@ class VideoMessageVerificationIncomplete(RuntimeError):
         self.after = after
 
 
-def _expected_sampled_frames(timestamps: Sequence[float], effective_fps: float) -> int:
-    from remove_ai_watermarks.video_invisible import select_sampled_indices
+def _selection_clock(frame_count: int, selected: Sequence[int]) -> tuple[float, ...]:
+    """Timestamps from which the shared sampler picks exactly ``selected`` at any rate.
 
-    return len(select_sampled_indices(timestamps, effective_fps))
+    The fidelity probe samples at the delivered average rate, which on a variable
+    timeline is not the rate the candidate was sampled at. Selected frames sit hours
+    apart, so each is due; a skipped frame stays at zero, before the next due time.
+    """
+    clock = [0.0] * frame_count
+    for order, index in enumerate(selected):
+        clock[index] = order * 3600.0
+    return tuple(clock)
+
+
+def _encode_timed_frames(
+    frames: Generator[NDArray[Any]],
+    source: Path,
+    output: Path,
+    *,
+    size: tuple[int, int],
+    fps: float,
+    timestamps: tuple[float, ...],
+) -> None:
+    """Encode sampled frames at their source presentation times and copy the audio."""
+    from contextlib import suppress
+    from dataclasses import replace
+
+    from remove_ai_watermarks._internal.constants import ISOBMFF_VIDEO_EXTENSIONS
+    from remove_ai_watermarks.video_encoding import (
+        abort_raw_video_encoder,
+        finish_raw_video_encoder,
+        mux_encoded_video,
+        probe_video_encode_profile,
+        raw_video_command,
+        staged_video_output,
+        start_raw_video_encoder,
+    )
+    from remove_ai_watermarks.video_seedance import _match_video_end
+    from remove_ai_watermarks.video_visible import _timestamp_time_base, _TimestampedNutWriter
+
+    profile = probe_video_encode_profile(source)
+    time_base = _timestamp_time_base(profile.time_base)
+    profile = replace(profile, time_base=str(time_base), pixel_format="yuv420p")
+    width, height = size
+    with closing(frames), staged_video_output(output) as (encoded, temporary):
+        process = start_raw_video_encoder(
+            raw_video_command(
+                encoded,
+                width=width,
+                height=height,
+                fps=fps,
+                crf=18,
+                profile=profile,
+                timestamped_input=True,
+                copy_input_timestamps=True,
+            )
+        )
+        writer: _TimestampedNutWriter | None = None
+        try:
+            writer = _TimestampedNutWriter(
+                process.stdin,
+                width=width,
+                height=height,
+                time_base=time_base,
+                start_pts=round(timestamps[0] / float(time_base)),
+            )
+            for frame, timestamp in zip(frames, timestamps, strict=True):
+                writer.write(frame, timestamp)
+            writer.close()
+            writer = None
+            finish_raw_video_encoder(process, encoded, operation="video message encode")
+            if output.suffix.lower() in ISOBMFF_VIDEO_EXTENSIONS:
+                # Before the mux: this remux would shift copied AAC timing. A source
+                # without a declared stream duration has no end to match.
+                with suppress(Exception):
+                    _match_video_end(encoded, source)
+            mux_encoded_video(encoded, source, temporary, strip_metadata=True, copy_input_timestamps=True)
+        except Exception:
+            if writer is not None:
+                with suppress(Exception):
+                    writer.close()
+            abort_raw_video_encoder(process)
+            raise
 
 
 def _quality_passes(profile: str, quality: dict[str, Any]) -> bool:
@@ -428,18 +529,22 @@ def remove_video_message(
     first complete negative is published. Force permits only the final failed
     candidate, preserving its verification status. Processing samples at up to
     12 fps, strips metadata, and copies source audio without cleaning its marks.
-    Nonuniform or nonzero-based video timelines and additional stream types are
-    rejected. These public-model checks do not establish removal of SynthID.
+    Sampled frames keep their source presentation times, including nonuniform and
+    nonzero-based timelines, except in AVI and FLV outputs, which are
+    constant-rate. Additional stream types are rejected. These public-model
+    checks do not establish removal of SynthID.
     """
     import math
     from dataclasses import replace
 
     from remove_ai_watermarks._internal.utils import staged_sibling
+    from remove_ai_watermarks.video_encoding import HIGH_BIT_DEPTH_PIXEL_FORMATS, probe_video_encode_profile
     from remove_ai_watermarks.video_invisible import (
         encode_video_frames,
         fit_video_size,
         iter_sampled_frames,
         regenerate_video_candidate,
+        select_sampled_indices,
     )
     from remove_ai_watermarks.video_quality import measure_video_fidelity
 
@@ -464,7 +569,21 @@ def remove_video_message(
         return VideoMessageRemovalResult(original, None, before, None, None, True)
     geometry, audio_streams, source_timestamps = _processing_source(original)
     effective_fps = min(12.0, geometry[2])
-    expected_frames = _expected_sampled_frames(source_timestamps, effective_fps)
+    selected = select_sampled_indices(source_timestamps, effective_fps)
+    expected_frames = len(selected)
+    if expected_frames < 2:
+        raise ValueError("Video message processing requires at least two sampled video frames")
+    selected_timestamps = tuple(source_timestamps[index] for index in selected)
+    high_depth = method != "codec" and probe_video_encode_profile(original).pixel_format in HIGH_BIT_DEPTH_PIXEL_FORMATS
+    keeps_source_clock = target.suffix.lower() not in _CONSTANT_RATE_SUFFIXES
+    if not keeps_source_clock and any(
+        abs(timestamp - index / effective_fps) > 0.5 / effective_fps
+        for index, timestamp in enumerate(selected_timestamps)
+    ):
+        raise ValueError(
+            f"{target.suffix} output cannot keep this video's frame times (variable rate or late start); "
+            "use .mp4, .mov, .mkv or .webm output"
+        )
     profiles: tuple[tuple[str, float | None], ...]
     if method == "auto":
         profiles = (("codec", None), ("vae", 0.0), ("vae", 0.15), ("vae", 0.25))
@@ -476,16 +595,22 @@ def remove_video_message(
     for index, (profile, noise) in enumerate(profiles):
         try:
             with staged_sibling(target) as staged:
-                if profile == "codec":
-                    frames = iter_sampled_frames(
-                        original,
-                        source_fps=geometry[2],
-                        duration=None,
-                        effective_fps=effective_fps,
-                        size=fit_video_size(*geometry[:2], long_side),
-                        timestamps=source_timestamps,
-                    )
+                output_size = fit_video_size(*geometry[:2], long_side)
+                frames = iter_sampled_frames(
+                    original,
+                    source_fps=geometry[2],
+                    duration=None,
+                    effective_fps=effective_fps,
+                    size=output_size,
+                    timestamps=source_timestamps,
+                    high_depth=profile != "codec" and high_depth,
+                )
+                if profile == "codec" and not keeps_source_clock:
                     encode_video_frames(frames, original, staged, fps=effective_fps)
+                elif profile == "codec":
+                    _encode_timed_frames(
+                        frames, original, staged, size=output_size, fps=effective_fps, timestamps=selected_timestamps
+                    )
                 else:
                     from remove_ai_watermarks._internal.video_message_regeneration import load_runtime
 
@@ -495,14 +620,16 @@ def remove_video_message(
                         staged,
                         noise_std=float(noise or 0),
                         long_side=long_side,
-                        fps=12,
+                        # Native cadence over the sampled stream keeps each source time.
+                        fps=None if keeps_source_clock else 12,
                         batch_size=1,
                         seed=0,
                         device=device,
                         runtime=runtime,
                         temporal_stabilize=temporal_stabilize,
-                        timestamps=source_timestamps,
-                        output_size=fit_video_size(*geometry[:2], long_side),
+                        timestamps=selected_timestamps if keeps_source_clock else source_timestamps,
+                        output_size=output_size,
+                        _frame_stream=frames if keeps_source_clock else None,
                     )
                 _restore_audio_metadata(staged, audio_streams)
                 after = identify_video_message(staged, reference_hex=reference_hex, scheme=scheme, check_message=verify)
@@ -514,7 +641,7 @@ def remove_video_message(
                     staged,
                     source_geometry=geometry,
                     duration=None,
-                    source_timestamps=source_timestamps,
+                    source_timestamps=_selection_clock(len(source_timestamps), selected),
                 )
                 if quality.get("frames") != expected_frames or (
                     after.reading is not None and after.reading.frames != expected_frames

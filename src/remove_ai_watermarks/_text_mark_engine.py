@@ -26,6 +26,8 @@ import numpy as np
 from remove_ai_watermarks import image_io
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,23 @@ logger = logging.getLogger(__name__)
 # genuine mark while killing the icon/thumbnail noise band (<=96 px). Detection is
 # skipped (verdict stays "unknown", the safe default) rather than risk a false
 # positive; removal is gated on detection, so it is suppressed too.
-_MIN_DETECT_SHORT_SIDE = 200
+MIN_DETECT_SHORT_SIDE = 200
+_MIN_DETECT_SHORT_SIDE = MIN_DETECT_SHORT_SIDE
+
+# Default growth of a detector-aligned alpha footprint, as a fraction of the aligned
+# glyph height. A mark's anti-aliased edge and the resize error of its alpha asset
+# both scale with the rendered size, so a fixed one- or two-pixel dilation that
+# suffices on a small mark leaves a bright halo ring around large glyphs. Learned
+# inpainters read that ring as structure and redraw the glyph outlines: on a
+# 2048-pixel Doubao export (81-pixel glyph box) the 1-pixel footprint left every
+# outline legible after LaMa, 2 pixels left one stroke, and 3 pixels left none.
+ALIGNED_ALPHA_HALO_FRAC = 0.04
+
+
+def aligned_halo_radius(glyph_h: int, base: int = 1) -> int:
+    """Default dilation radius of an aligned alpha footprint for a glyph box ``glyph_h`` tall."""
+    return max(base, round(ALIGNED_ALPHA_HALO_FRAC * glyph_h))
+
 
 # Provenance-confirmed NCC relaxation. When external metadata already confirms the
 # vendor (so the mark is present with high prior), a faint or slightly re-rendered
@@ -301,6 +319,31 @@ def _template_match_best(
 def template_match_score(box_mask: NDArray[Any], scale_base: int, config: TextMarkConfig) -> float:
     """Zero-mean normalized correlation of the expected glyph against ``box_mask``."""
     return _template_match_best(box_mask, scale_base, config)[0]
+
+
+def iter_match_peaks(
+    scores: NDArray[Any],
+    template_w: int,
+    template_h: int,
+    *,
+    floor: float,
+    limit: int = 16,
+) -> Iterator[tuple[float, int, int]]:
+    """Yield distinct match peaks, strongest first, so a gate can reject one and try the next.
+
+    The strongest peak is always yielded; the rest only at or above ``floor``, so a
+    frame without a plausible match costs one ``minMaxLoc``. Around each consumed peak
+    half a template height is suppressed, and ``limit`` bounds the work on dense texture.
+    """
+    radius = max(1, min(template_w, template_h) // 2)
+    for index in range(limit):
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if index and score < floor:
+            return
+        yield float(score), int(x), int(y)
+        if index == 0:
+            scores = scores.copy()
+        scores[max(0, y - radius) : y + radius + 1, max(0, x - radius) : x + radius + 1] = -1.0
 
 
 def glyph_detail_ncc(patch: NDArray[Any], template: NDArray[Any]) -> float:
@@ -882,7 +925,8 @@ class TextMarkEngine:
         alpha: NDArray[Any],
         *,
         alpha_floor: float,
-        dilate: int,
+        dilate: int | None,
+        base_dilate: int = 1,
     ) -> NDArray[Any] | None:
         """Place an alpha footprint on the detector's winning template box.
 
@@ -890,6 +934,9 @@ class TextMarkEngine:
         can only partly recover. The winning match already fixes the template's position
         and scale, so engines with a trustworthy alpha asset can reuse that alignment
         for their removal mask instead of running another search.
+
+        ``dilate=None`` selects the default footprint: ``base_dilate`` raised to the
+        size-relative :func:`aligned_halo_radius`. An explicit ``dilate`` is exact.
         """
         if not detection.detected or detection.match_box is None:
             return None
@@ -905,6 +952,7 @@ class TextMarkEngine:
         aligned = cv2.resize(alpha, (glyph_w, glyph_h), interpolation=cv2.INTER_LINEAR)
         local_mask = np.zeros((loc.h, loc.w), np.uint8)
         local_mask[y0 : y0 + glyph_h, x0 : x0 + glyph_w] = (aligned > alpha_floor).astype(np.uint8) * 255
+        dilate = aligned_halo_radius(glyph_h, base_dilate) if dilate is None else max(0, dilate)
         if dilate > 0:
             kernel = np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)
             local_mask = cv2.dilate(local_mask, kernel)

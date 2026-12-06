@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -23,9 +24,28 @@ def test_video_invisible_target_cohort_gates_pixel_regeneration_accurately() -> 
     assert video.video_invisible_target_cohort({}, "veo") == "synthid"
     assert video.video_invisible_target_cohort({}, "seedance") == "seedance"
     assert video.video_invisible_target_cohort({"app_aigc": "CapCut AI"}, None) == "seedance"
+    assert (
+        video.video_invisible_target_cohort({"c2pa_manifest": "store", "claim_generator": "Dreamina"}, "dreamina")
+        is None
+    )
+    assert (
+        video.video_invisible_target_cohort(
+            {
+                "c2pa_manifest": "store",
+                "issuer": "BytePlus (ByteDance)",
+                "source_type": "trainedAlgorithmicMedia",
+                "ai_model": "dreamina-seedance-2-5",
+            },
+            None,
+        )
+        == "seedance"
+    )
     assert video.video_invisible_target_cohort({}, None, explicit_vendor="google") == "synthid"
     assert video.video_invisible_target_cohort({}, None, explicit_vendor="bytedance") == "seedance"
     assert video.video_invisible_target_cohort({}, None, explicit_vendor="meta") == "meta"
+    meta_issuer = {"issuer": "Meta Media Foundation"}
+    assert video.video_invisible_target_cohort(meta_issuer) is None
+    assert video.video_invisible_target_cohort({**meta_issuer, "source_type": "trainedAlgorithmicMedia"}) == "meta"
 
     # Neutral C2PA signers, ComfyUI, and proven metadata/SEI-only AI models -> None (lossless pixels!)
     assert (
@@ -36,10 +56,6 @@ def test_video_invisible_target_cohort_gates_pixel_regeneration_accurately() -> 
     )
     assert video.video_invisible_target_cohort({"workflow": '{"nodes": []}'}, None) is None
     assert video.video_invisible_target_cohort({"kling_sei": "kling-ai", "aigc_producer": "kling"}, "kling") is None
-    assert (
-        video.video_invisible_target_cohort({"c2pa_manifest": "store", "claim_generator": "Dreamina"}, "dreamina")
-        is None
-    )
     assert video.video_invisible_target_cohort({"c2pa_manifest": "store", "issuer": "RUNWAY AI, INC."}, None) is None
     assert (
         video.video_invisible_target_cohort({"c2pa_manifest": "store", "claim_generator": "xAI Grok Imagine"}, None)
@@ -94,6 +110,22 @@ def test_audio_auto_scrub_restricts_to_certified_vendors_and_resolves_device(
     assert audio.should_auto_scrub_audio(cartesia_rep, method="auto", explicit_vendor=None) is False
     assert audio.should_auto_scrub_audio(openai_rep, method="auto", explicit_vendor=None) is False
 
+    meta_rep = audio.AudioProvenanceReport(
+        tmp_path / "m.mp4",
+        "mp4",
+        stream,
+        {"issuer": "Meta Media Foundation", "source_type": "trainedAlgorithmicMedia"},
+        "not_detected",
+        (),
+        (),
+    )
+    meta_detected_rep = replace(meta_rep, watermark_status="detected")
+    assert audio.audio_metadata_vendor(meta_rep.metadata_markers) == "meta"
+    assert not meta_rep.invisible_watermark_hints
+    assert audio.should_auto_scrub_audio(meta_rep, method="auto", explicit_vendor=None) is True
+    assert audio.adaptive_auto_profiles("auto", meta_rep) == ("dac", "encodec", "combined")
+    assert audio.adaptive_auto_profiles("auto", meta_detected_rep) == ("dac", "spectral", "combined")
+
     # CPU-only profiles always resolve "auto" to "cpu"
     assert audio.resolve_audio_device("auto", "spectral") == "cpu"
     assert audio.resolve_audio_device("auto", "spectral") == "cpu"
@@ -113,3 +145,19 @@ def test_blend_hf_crossover_matches_low_band_rms() -> None:
     orig_rms = float(np.sqrt(np.mean(orig**2)))
     blended_rms = float(np.sqrt(np.mean(blended**2)))
     assert abs(blended_rms - orig_rms) / orig_rms < 0.05
+
+
+def test_mirelo_audio_routes_to_the_lightest_audioseal_profile(tmp_path: Path) -> None:
+    """Mirelo's mark is public AudioSeal: metadata or a hint names it, and a negative reading stays a negative."""
+    stream = audio_io.AudioStreamInfo(
+        index=0, sample_rate=44100, channels=1, codec="mp3", start_time=Fraction(0), duration=Fraction(2)
+    )
+
+    def report(markers: dict[str, str]) -> audio.AudioProvenanceReport:
+        return audio.AudioProvenanceReport(tmp_path / "m.mp3", "mp3", stream, markers, "not_detected", (), ())
+
+    signed = report({"claim_generator": "Mirelo"})
+    assert audio.audio_metadata_vendor(signed.metadata_markers) == "mirelo"
+    assert audio.adaptive_auto_profiles("auto", signed) == ("spectral", "combined")
+    assert audio.adaptive_auto_profiles("auto", report({}), vendor="mirelo") == ("spectral", "combined")
+    assert audio.should_auto_scrub_audio(signed, method="auto", explicit_vendor=None) is False

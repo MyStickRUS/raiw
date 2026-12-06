@@ -97,6 +97,14 @@ def is_available() -> bool:
     return module_available("torch", "diffusers")
 
 
+def _adaptive_video_guide_long_side(width: int, height: int) -> int:
+    """Scale the guide with source geometry, keeping it between 512 and 768 when possible."""
+    source_long_side = max(width, height)
+    if source_long_side < 512:
+        return max(VIDEO_SYNTHID_LATENT_MULTIPLE, source_long_side)
+    return min(768, max(512, round(0.60 * source_long_side)))
+
+
 def _fit_size(width: int, height: int, long_side: int) -> tuple[int, int]:
     """Fit dimensions to ``long_side`` while preserving aspect and VAE alignment."""
     if width <= 0 or height <= 0:
@@ -251,7 +259,6 @@ def select_sampled_indices(
     """Return frame indices selected by the uniform relative-timestamp sampling schedule."""
     if not timestamps:
         return []
-    sample_period = 1.0 / effective_fps
     base_ts = float(timestamps[0])
     next_sample_time = 0.0
     selected: list[int] = []
@@ -259,9 +266,10 @@ def select_sampled_indices(
         rel_ts = float(ts) - base_ts
         if duration is not None and rel_ts + 1e-9 >= duration:
             break
-        if rel_ts + 1e-9 >= next_sample_time:
+        # Containers round frame times, some to a millisecond, so allow one.
+        if rel_ts + 1e-3 >= next_sample_time:
             selected.append(index)
-            next_sample_time += sample_period
+            next_sample_time = len(selected) / effective_fps
     return selected
 
 
@@ -563,6 +571,7 @@ def regenerate_video_candidate(
     encoder: str = "software",
     compute_metrics: bool = True,
     _frame_stream: Iterable[NDArray[Any]] | None = None,
+    _adaptive_lanczos_guide: bool = False,
 ) -> RegenerationMetrics:
     """Regenerate video pixels and return fidelity metrics.
 
@@ -595,7 +604,10 @@ def regenerate_video_candidate(
         raise ValueError("encoder must be software, auto, videotoolbox, or nvenc")
     width, height, source_fps = _probe_video(source)
     out_w, out_h = (width, height) if output_size is None else output_size
-    size = _fit_size(out_w, out_h, min(long_side, max(out_w, out_h)))
+    guide_long_side = (
+        _adaptive_video_guide_long_side(out_w, out_h) if _adaptive_lanczos_guide else min(long_side, max(out_w, out_h))
+    )
+    size = _fit_size(out_w, out_h, guide_long_side)
     preserve_native_cadence = fps is None
     effective_fps = source_fps if fps is None else min(fps, source_fps)
     if (out_w, out_h) != (width, height) or effective_fps < source_fps - 0.5:
@@ -762,7 +774,12 @@ def regenerate_video_candidate(
                     for out_batch in _stream_batches(sampled_frames, batch_size):
                         frame_queue.extend(out_batch)
                         small_batch = [cv2.resize(frm, size, interpolation=cv2.INTER_AREA) for frm in out_batch]
-                        yield from zip(small_batch, _encode_decode_small(small_batch), strict=True)
+                        vae_batch = (
+                            [cv2.resize(frm, size, interpolation=cv2.INTER_LANCZOS4) for frm in out_batch]
+                            if _adaptive_lanczos_guide
+                            else small_batch
+                        )
+                        yield from zip(small_batch, _encode_decode_small(vae_batch), strict=True)
 
                 raw_pairs: Iterable[tuple[NDArray[Any], NDArray[Any]]] = (
                     iter_stabilized_regenerated_frames(_small_pairs()) if temporal_stabilize else _small_pairs()
@@ -775,12 +792,11 @@ def regenerate_video_candidate(
 
             for reference, candidate in _final_pairs():
                 if nut_writer is not None and active_timestamps is not None:
-                    ts_val = (
-                        active_timestamps[frame_count]
-                        if frame_count < len(active_timestamps)
-                        else active_timestamps[-1] + (frame_count - len(active_timestamps) + 1) / effective_fps
-                    )
-                    nut_writer.write(candidate, ts_val)
+                    if frame_count >= len(active_timestamps):
+                        raise ValueError(
+                            f"Decoded more video frames than the {len(active_timestamps)} presentation times"
+                        )
+                    nut_writer.write(candidate, active_timestamps[frame_count])
                 else:
                     write_raw_frame_bytes(frame_pipe, candidate)
                 if compute_metrics:
@@ -809,6 +825,8 @@ def regenerate_video_candidate(
                 nut_writer = None
             if frame_count < 2:
                 raise ValueError("The selected clip produced fewer than two frames")
+            if use_timestamped_nut and active_timestamps is not None and frame_count != len(active_timestamps):
+                raise ValueError(f"Decoded {frame_count} video frames for {len(active_timestamps)} presentation times")
             finish_raw_video_encoder(
                 process,
                 encoded_video,

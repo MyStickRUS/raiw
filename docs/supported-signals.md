@@ -19,16 +19,20 @@ The `visible` command registers these mark keys:
 | `yuanbao` | `元宝` over `AI生成` | Bottom right | Separate strict and provenance-corroborated templates cover the measured two-line rasterizations; both lines and the 2D glyph detail must match. |
 | `dola` | `Dola AI` | Bottom right | Text detector and detector-aligned wordmark footprint. |
 | `workbuddy` | `AI生成` and `WORKBUDDY>_` | Bottom right | Separate templates cover the single-line and stacked two-line layouts; corroborated by the registered Tencent WorkBuddy TC260 producer code. |
-| `samsung` | Italian or Korean Galaxy AI disclosure | Bottom left | Independently gated text layouts cover `Contenuti generati dall'AI` and `AI로 생성한 콘텐츠`; the Italian layout's lower gate needs Samsung AI-edit metadata. |
+| `samsung` | Italian, Korean, Russian, English, Spanish, or French Galaxy AI disclosure | Bottom left | Independently gated text layouts cover `Contenuti generati dall'AI`, `AI로 생성한 콘텐츠`, `Содержимое, сгенерированное ИИ`, `AI-generated content`, `Contenido generado por IA`, and `Contenu généré par l'IA`; the Italian, English, and Spanish layouts' lower gates require Samsung AI-edit metadata. |
 | `runninghub` | `RunningHub AI生成` | Top left | Strict visual and position gates. |
 | `baidu` | `百度 AI生成` | Bottom right | Detector and extended removal footprint. |
 | `liblib` | `LiblibAI` | Bottom center | Historical wordmark variant; includes a minimum image size gate. |
 | `liblib_pill` | Compact `AI生成` pill | Top left | Auto removal requires LiblibAI metadata or the bottom-center wordmark, plus a flat background under the pill. |
 | `microsoft` | Microsoft white AI badge or beige `Made with AI` pill | Top right | Each layout has its own strict visual gate; auto can use Microsoft provenance for the original badge's measured [relaxed gate](module-internals.md#visible-mark-removal). |
-| `jimeng_pill` | `AI生成` pill | Top left | A verified label layout can bypass the flat-background guard only with Jimeng provenance; the weak outline detector retains the product and background gates. |
+| `jimeng_pill` | `AI生成` pill | Top left | A verified label layout can bypass the flat-background guard only with Jimeng provenance; the weak outline detector is corroborated by a strict `jimeng` or `jianying` wordmark or by Jimeng metadata with a flat background. |
 | `generic_ai_label` | Bare `AI生成` text, no vendor wordmark | Bottom right | Brand-less TC260 compliance-stamp fallback (vivo and Xiaomi Gallery AI-edit output confirmed; see [module-internals.md](module-internals.md#generic-bare-ai生成-label)). Font-rendered synthetic asset; **calibrated on a synthetic corpus only**, not a real captured generator screenshot -- treat as weaker evidence than the vendor-tuned detectors above. |
 | `openart` | `OpenArt` wordmark (bowtie/infinity icon + brand name) | Frame center, not a corner | Confirmed from one customer-reported production case; no known metadata signal, so the visible mark is the only attribution route. **UNCALIBRATED**: procedurally reconstructed asset, no captured corpus -- see [module-internals.md](module-internals.md#openart-wordmark). |
 | `genspark` | Genspark sparkle badge and `Genspark` wordmark | Frame center, not a corner | Provisional: synthetic silhouette measured against a confirmed portrait export (0.836 NCC vs <= 0.550 across 98 non-Genspark controls; threshold 0.65). No known metadata signal. |
+| `mindvideo` | MindVideo AI play emblem and `MindVideo AI` wordmark | Top right | Contrast front end with top-right anchor and 2D glyph-detail gate (0.614-0.617 NCC vs <= 0.447 raw / 0.059 detail across 1,498 corpus controls; threshold 0.52). |
+| `higgsfield` | `HIGGSFIELD AI` italic wordmark and slanted badge | Bottom right | Composite silhouette retaining the bright neon-lime `AI` badge with dark glyph cutout (0.706 NCC vs <= 0.416 across 1,498 corpus controls; strict threshold 0.54). |
+| `capcut` | `CapCut Ai` wordmark with sparkle dot | Top left | Contrast front end with top-left anchor and 2D glyph-detail gate (0.694 NCC vs <= 0.403 raw / 0.053 detail across 1,498 corpus controls; threshold 0.52). |
+| `jianying` | `剪映AI` wordmark | Bottom right | Contrast front end with bottom-right anchor and 2D glyph-detail gate (0.581-0.583 NCC vs <= 0.333 across 1,498 corpus controls; threshold 0.46). Corroborates the companion top-left `jimeng_pill`. |
 
 `--mark auto` evaluates all registered marks and removes every selected match.
 Known marks are localized to a mask, then the selected fill backend reconstructs
@@ -66,7 +70,7 @@ pill detector; the generic pill shape does not attribute LiblibAI on its own.
 | `jimeng_pill` | Compact `AI生成` pill | Fixed top-left corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, pairs with `jimeng` for simultaneous dual-mark removal. |
 | `qwen` | `千问AI生成`, Qwen Create symbol, or 3-lobe pinwheel + `Qwen` | Fixed bottom-right corner | Covers both domestic Chinese and international Latin `Qwen` video marks; corroborated by Alibaba TC260 provenance. |
 | `yuanbao` | `元宝` over `AI生成` | Fixed bottom-right corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, corroborated by Tencent TC260 provenance. |
-| `baidu` | `百度 AI生成` | Fixed bottom-right corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, corroborated by Baidu TC260 provenance. |
+| `baidu` | `百度 AI生成` | Fixed bottom-right corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, corroborated by Baidu TC260 provenance. A gold-text variant in a native animated export fell below the detector threshold. |
 | `runninghub` | `RunningHub AI生成` | Fixed top-left corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, corroborated by RunningHub TC260 provenance. |
 | `microsoft` | Microsoft white AI badge or beige `Made with AI` pill | Fixed top-right corner | Calibrated at `0/71` corpus FPs; anchored temporal recurrence, corroborated by Microsoft C2PA provenance. |
 | `pixverse` | `PixVerse.ai` wordmark | Fixed top-right corner | Anchored temporal recurrence at `>= 0.36` (`>= 0.42` strong), corroborated by PixVerse C2PA provenance. |
@@ -74,12 +78,14 @@ pill detector; the generic pill shape does not attribute LiblibAI on its own.
 | `heygen` | Two-line `Hey [diamond] / Gen` corner badge | Fixed bottom-right corner | Targets only the corner AI badge (`anchor_iou=0.85`); diagonal tiled preview watermarks are out of scope and rejected. |
 | `sync_labs` | Lens-circle icon + `sync.so` | Fixed top-left corner | Anchored temporal recurrence at `>= 0.44` (`>= 0.50` strong), corroborated by Synchronicity Labs C2PA provenance. |
 | `tiktok_ai` | Dark translucent `AI-generated` rounded pill | Fixed bottom-left corner | Requires both top-hat glyph match and pill text-over-background contrast, corroborated by TikTok AI C2PA provenance. |
+| `runway` | Lowercase `runway` wordmark (free tier) | Fixed bottom-right corner | Short-side scaled (`~1/8` short-side width at `~1/24` short-side margins); anchored temporal recurrence at `>= 0.50` (`>= 0.56` strong), corroborated by Runway C2PA provenance while leaving paid C2PA-only Runway clips untouched. |
+| `higgsfield` | Italic `HIGGSFIELD` wordmark + neon-lime `AI` badge (free tier) | Fixed bottom-right corner | Short-side scaled (`~0.2935` short-side width); anchored temporal recurrence at `>= 0.50` (`>= 0.56` strong, `0/85` corpus FPs), exempt from third-party C2PA/TC260 vetoes so hosted HappyHorse, FLUX.3, Kling, Veo, Seedance, and Intone free-tier exports clear cleanly. |
 | `generic_ai_label` | Bare `AI生成` TC260 label | Fixed bottom-right corner | Calibrated at `0/71` corpus FPs; fallback for brand-less TC260 video exports. |
 
 `video identify`, `video visible`, and `video all` share this registry and the
 same temporal arbiter. It is separate from the image registry because selection
 is made over a sequence rather than one raster. The default `auto` mode scans
-all twenty-three entries in one decode pass, co-selecting spatially disjoint marks
+all registered `VIDEO_VISIBLE_MARKS` entries in one decode pass, co-selecting spatially disjoint marks
 (for example a top-left pill and a bottom-right wordmark) for single-pass removal
 subject to the Veo/Sora overlap exception above; an explicit mark restricts the
 scan to that row.
@@ -222,6 +228,14 @@ and WavMark models, public Perth v1, and an experimental SilentCipher-44k receiv
 and native sample clocks for validated 24 and 48 kHz sources. Other native
 clocks are not added automatically; neither a quiet resampled receiver
 nor a matching public-model mark establishes production-provider attribution.
+Mirelo SFX files carry a C2PA manifest signed `Mirelo AI GmbH` whose
+`ai.mirelo.watermark` assertion names AudioSeal. The public detector read the mark
+on 4 of 4 SFX 1.6 files served by Higgsfield (November 2026), and the `spectral`
+profile left it undetected on all four with the quality gate passed. Stripped files
+keep the mark, but nothing in them names Mirelo.
+AudioSeal excludes stationary tonal spans (pure tones, square or sawtooth
+waves), where its public detector reads unmarked audio as marked; checks
+covering them are unverified rather than negative.
 WavMark separately checks the published OpenVoice default raw framing at
 fixed native offsets, alongside its synchronized public-model scan. This
 signature does not cover custom messages or shifted/resampled framing, and its
@@ -231,7 +245,7 @@ streaming spectral, neural-codec (EnCodec, and 44.1 kHz DAC and SNAC both defaul
 `preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks), and
 combined processing. The 44.1 kHz DAC codec profile handles mono, raw mid/side
 stereo, and tagged 5.1/7.1 surround and is what `auto` selects when pre-strip
-metadata or an explicit audio vendor names ElevenLabs, Google SynthID, or
+metadata or an explicit audio vendor names ElevenLabs, Producer.ai, Google SynthID, or
 another wideband AI audio cohort. None implements a SynthID decoder.
 Default removal requires a
 source-positive and saved-output-negative check; resistant and incomplete
@@ -384,8 +398,9 @@ removal.
 The explicit [`video message`](cli.md#public-model-video-messages) route
 compares an independently known message under pinned public VideoSeal, PixelSeal,
 or ChunkySeal weights and gates processing on saved-file checks. A separate blind
-presence check (`detect_video_watermark_presence`) reads detection probability
-and cross-frame payload stability without a reference message. Neither adds
+presence check (`detect_video_watermark_presence`) combines channel-0 detection
+probability, cross-frame bit-logit margin, and payload sign stability without a
+reference message. Neither adds
 these signals to generic AI-origin identification.
 
 [Non-SynthID video coverage](non-synthid-video.md) separates registry
@@ -409,9 +424,11 @@ regeneration (`remove_video_wan`, using `chunk_frames=193` and
 pre-strip metadata and visible-mark signals while preferring CUDA `Wan 2.1` when
 available. On the label-free Seedance `forest` and held-out `bottle`
 carriers, `wan21-seedance` passed matched-control CapCut checks at
-higher PSNR and lower temporal residual than `seedance` (whereas
-Dreamina and BytePlus enterprise API exports cleared via C2PA metadata stripping
-alone); on `flow-001`, `lite-003`, 2-window 240-frame
+higher PSNR and lower temporal residual than the earlier `seedance` recipe.
+Later checks on BytePlus Dreamina Seedance 2.5 found a CapCut-detectable pixel
+signal after C2PA stripping. The model-qualified route is covered in the
+[native-video study](non-synthid-video.md#native-meta-and-bytedance-video-checks).
+On `flow-001`, `lite-003`, 2-window 240-frame
 `google-gemini-omni-flash-api`, and `veo-3-1`, `wan21-synthid`
 passed matched-control Google Gemini checks at native `1280x720 @ 24 fps`,
 including full-audiovisual MP4 deliveries paired with 44.1 kHz `--method dac`. See the
@@ -423,11 +440,12 @@ open DWT-DCT watermark used by some Stable Diffusion, SDXL, and FLUX workflows.
 That signal is carrier and transformation sensitive, so a negative is still
 not a universal clean verdict.
 
-Video identification exposes `invisible_watermark_hints` for registered
-C2PA-declared watermark schemes and supported SynthID metadata. It also infers
-Amazon Nova Reel from AI-asserting Bedrock video provenance, following
-[Amazon's Nova Reel service card](https://docs.aws.amazon.com/ai/responsible-ai/nova-reel/overview.html).
-These hints do not verify a surviving pixel watermark or successful removal.
+Video and audio identification expose `invisible_watermark_hints` for registered
+C2PA-declared watermark schemes, supported SynthID metadata, and vendor-documented
+waveform/video watermark policies (such as Amazon Nova Reel on AI-asserting Bedrock
+video provenance, following
+[Amazon's Nova Reel service card](https://docs.aws.amazon.com/ai/responsible-ai/nova-reel/overview.html)).
+These hints do not verify a surviving pixel/waveform watermark or successful removal.
 Registered fingerprint algorithms remain metadata, outside the watermark hints.
 
 ## Provider overview
@@ -446,10 +464,10 @@ Registered fingerprint algorithms remain metadata, outside the watermark hints.
 | Adobe Firefly | None registered | Optional TrustMark decoder and neural remover (`P`, `Q`, `C`); diffusion fallback when C2PA declares `com.adobe.trustmark.*` | C2PA |
 | Midjourney | None registered | No registered pixel decoder | EXIF, XMP, and IPTC signals |
 | Luma AI | None registered | No registered pixel decoder | PNG text generator tags (Uni-1) |
-| ByteDance generators | Doubao, Jimeng, Dola, and Seedance marks | Seedance reconstruction (`seedance` and CUDA `wan21-seedance`); no local pixel decoder | TC260 AIGC (Doubao, Jimeng, Volcano Engine), supported C2PA (Dreamina, Dola, Pippit AI, BytePlus), and exact app-export AIGC disclosures |
+| ByteDance generators | Doubao, Jimeng, Dola, and Seedance marks | Seedance reconstruction (`seedance` and CUDA `wan21-seedance`); no local pixel decoder | TC260 AIGC (Doubao, Jimeng, Volcano Engine), supported C2PA (Dreamina, Dola, Pippit, BytePlus), and exact app-export AIGC disclosures |
 | Tencent Yuanbao and WorkBuddy | Yuanbao and WorkBuddy image marks | No registered pixel decoder | TC260 AIGC (with raw-hex SM2 `SecurityData` on Yuanbao) |
 | Meitu, vivo, Xiaomi, and Agnes AI | Generic `AI生成` label on vivo and Xiaomi Gallery AI edits | No registered pixel decoder | TC260 AIGC producer attribution |
-| Sync Labs, PixelBin.io, and TikTok AI | None registered | No registered pixel decoder | C2PA attribution |
+| sync. labs, Pixelbin, and TikTok AI | None registered | No registered pixel decoder | C2PA attribution |
 | Qwen | Qwen mark | No registered pixel decoder | TC260 AIGC |
 | Kling AI | Kling AI image and video marks | No pixel-domain mark found on tested exports (`provider-original.mp4`, `Kling 3.0 Turbo`, `Kling O3 Standard` with AAC audio, `Kling Image v3`); `kling.ai/detection`'s `"Invisible watermark"` row reads the H.264 `kling-ai` SEI tag (`3/3` MP4 originals `Detected -> Not detected` after lossless `video metadata --remove`) | TC260 AIGC and the video SEI tag (verified `0/5` on `kling.ai/detection` after lossless metadata/SEI strip) |
 | Vidu (ShengShu) | Vidu video mark | No registered pixel decoder | TC260 AIGC in the MP4 `AIGC` key |
@@ -461,7 +479,8 @@ Registered fingerprint algorithms remain metadata, outside the watermark hints.
 | LiblibAI | LiblibAI wordmark and compact pill | No registered pixel decoder | TC260 AIGC |
 | RunningHub | RunningHub mark | No registered pixel decoder | TC260 AIGC |
 | Honor YOYO AI editing | No registered AI mark; forum account overlay is separate | No registered pixel decoder | EXIF UserComment TC260 AIGC with nested RSA/content signature, reported unsupported |
-| Samsung Galaxy AI | One locale specific mark | No registered pixel decoder | C2PA and Samsung markers |
+| Samsung Galaxy AI | Six locale-specific bottom-left marks (`it`, `ko`, `ru`, `en`, `es`, `fr`) | No registered pixel decoder | C2PA and Samsung markers |
+| MindVideo AI, Higgsfield AI, CapCut AI, and Jianying AI | Corner-anchored visible wordmarks/badges (`mindvideo`, `higgsfield`, `capcut`, `jianying`) | No registered pixel decoder | TC260 or C2PA where present (`jianying` corroborates `jimeng_pill`) |
 | Google Photos AI edits | None | SynthID provenance inference: 4/4 earlier edits positive (2026-09-25); large eraser and restyle positive, two small edits indeterminate (2026-10-01 UTC). No SynthID action in the manifest | C2PA signed "Google Photos" with a `compositeWithTrainedAlgorithmicMedia` action, plus XMP `photoshop:Credit` `Edited with Google AI` |
 | Apple Image Playground and Photos Clean Up | None | No registered pixel decoder; SynthID announced by Apple for a later update | XMP `photoshop:Credit` (`Apple Image Playground`, `Apple Photos Generative Edit: Clean Up`) with or without IPTC `digitalSourceType`; no C2PA on measured 2026-09 output |
 | xAI Grok / Aurora / Grok Imagine | None | No registered pixel decoder | C2PA signed `xAI Grok Imagine`, legacy EXIF/XMP/PNG/IPTC `Signature: <base64>` + UUID pair, and ISOBMFF `\xa9cmt` / `comment` `Signature: <base64>` video tag |

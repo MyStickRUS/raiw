@@ -88,6 +88,33 @@ def _composite_light(base: np.ndarray, alpha: np.ndarray, x: int, y: int, streng
     return out
 
 
+def composite_higgsfield_mark(
+    base: np.ndarray,
+    alpha: np.ndarray,
+    x: int,
+    y: int,
+    strength: float = 248.0,
+) -> np.ndarray:
+    """Composite the white italic HIGGSFIELD wordmark plus slanted neon-lime AI badge."""
+    gh, gw = alpha.shape[:2]
+    out = base.copy()
+    roi = out[y : y + gh, x : x + gw].astype(np.float32)
+    fg = np.full((gh, gw, 3), strength, np.float32)
+    fg[:, int(gw * 0.79) :] = (20.0, 250.0, 215.0)
+    a3 = np.clip(alpha, 0.0, 1.0)[:, :, None]
+    out[y : y + gh, x : x + gw] = np.clip(roi * (1.0 - a3) + fg * a3, 0, 255).astype(np.uint8)
+    return out
+
+
+def higgsfield_video_box(w: int, h: int, tmpl_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Return ``(x, y, tw, th)`` for the free-tier bottom-right HIGGSFIELD AI video mark."""
+    short = min(w, h)
+    tw = max(48, round(short * 0.2935))
+    th = max(10, round(tmpl_shape[0] * tw / tmpl_shape[1]))
+    rx, ry = round(short * 0.0225), round(short * 0.0322)
+    return w - tw - rx, h - th - ry, tw, th
+
+
 def _stamp_text_mark(
     key: str,
     base: np.ndarray,
@@ -143,8 +170,9 @@ def _stamp_text_mark(
     if x + gw > w or y + gh > h:
         return None
     at = _glyph_asset(f"{key}_alpha.png")
-    alpha = cv2.resize(at, (gw, gh))
-    alpha = alpha * alpha_mult
+    alpha = cv2.resize(at, (gw, gh)) * alpha_mult
+    if key == "higgsfield":
+        return composite_higgsfield_mark(base, alpha, x, y, _DEFAULT_STRENGTH), (x, y, gw, gh)
     return _composite_light(base, alpha, x, y, _STRENGTH.get(key, _DEFAULT_STRENGTH)), (x, y, gw, gh)
 
 
@@ -398,6 +426,19 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         out[by : by + bh, bx : bx + bw] = np.clip(roi * 0.45 + 32.0 * 0.55, 0, 255).astype(np.uint8)
         txt_alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0
         return _composite_light(out, txt_alpha, bx + pad_x, by + pad_y, 248)
+    elif key == "runway":
+        tmpl = templates["runway"]
+        th = max(10, round(short * 0.0285))
+        tw = max(36, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        margin = round(short * 0.0417)
+        x, y = w - tw - margin, h - th - margin
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.85
+        return _composite_light(base, alpha, x, y, 248)
+    elif key == "higgsfield":
+        tmpl = templates["higgsfield"]
+        x, y, tw, th = higgsfield_video_box(w, h, tmpl.shape)
+        alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0
+        return composite_higgsfield_mark(base, alpha, x, y, 248.0)
     elif key == "generic_ai_label":
         tmpl = templates["generic_ai_label"]
         tw = max(24, round(w * 0.172))
