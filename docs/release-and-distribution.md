@@ -32,7 +32,20 @@ line-number-specific location in `uv.lock`; its package order changes.
 
 Before choosing a version, verify it is absent from git tags, GitHub Releases,
 and PyPI. An unpublished remote tag still reserves that version; never move it,
-publish the next version instead.
+publish the next version instead. A version bump already on `origin/main`
+without its tag also reserves that version: another session is releasing it.
+
+### Concurrent releases
+
+When a release commit lands on `main` while another release is still in flight:
+
+- take the next version, and rebase onto the in-flight release commit;
+- a push to `main` cancels the `Tests` run already in progress there
+  (`test.yml` sets `cancel-in-progress`), so rerun the cancelled run for the
+  other release commit once your own run finishes;
+- tag only after the earlier release has finished `distribute.yml`. That
+  workflow does not guard against a lower version, so a later-published older
+  release would move Homebrew and the Hugging Face Space back to it.
 
 ## Publish flow
 
@@ -90,13 +103,23 @@ fan-out. They are published automatically together with
 `.github/workflows/publish-source-classify-hf.yml` whenever a push to `main`
 changes `docs/source-classify-hf/**` or the publisher workflow/scripts (and on
 manual `workflow_dispatch`). The workflow downloads the derivative
-`multi-provider-source-v10.npz` artifact (from `wiltodelta/raiw-source-classify`
+`multi-provider-source-v12.npz` artifact (from `wiltodelta/raiw-source-classify`
 GitHub Releases, a freeze tag in this repository, or Hugging Face Hub), verifies
-its SHA-256, uploads that file plus the tracked `README.md`, `metrics.json`,
-`website-content.json`, `infer.py`, `benchmark.py`, and `demo.ipynb` under
+its SHA-256, uploads that file plus the tracked `README.md`, `benchmark-card.png`, `metrics.json`,
+`website-content.json`, `infer.py`, `benchmark.py`, `demo.ipynb`, and the
+`transformers` `trust_remote_code` wrapper files
+(`configuration_raiw_source_classify.py`,
+`image_processing_raiw_source_classify.py`,
+`modeling_raiw_source_classify.py`, `preprocessor_config.json`) under
 `docs/source-classify-hf/` and a synthesized `config.json` to Hugging Face
-(while deleting retired Hub model repositories), pushes the lightweight GitHub
-repository tree to `wiltodelta/raiw-source-classify` over SSH using the
+(`wiltodelta/raiw-source-classify` and its exact-match search alias
+`wiltodelta/ai-image-detector`, while deleting retired Hub model repositories), pushes the standalone GitHub
+repository tree (including the auto-synced `raiw_source_classify` Python
+package, `Dockerfile`, Replicate `cog.yaml` + `predict.py`,
+`.github/workflows/docker.yml` for GHCR, `.github/workflows/replicate.yml` for
+Replicate, and `.github/workflows/pypi.yml` for idempotent PyPI Trusted
+Publishing, all triggering on `push` to `main` as well as releases) to
+`wiltodelta/raiw-source-classify` over SSH using the
 repository-scoped deploy key `RAIW_SOURCE_CLASSIFY_DEPLOY_KEY` (which in turn
 runs `wiltodelta/raiw-source-classify`'s `.github/workflows/sync-release.yml`
 under its own `GITHUB_TOKEN` to ensure the non-prerelease GitHub Release carries
@@ -109,7 +132,14 @@ live GitHub commit and release digest, and then runs
 `wiltodelta/ai-image-detector-leaderboard`, and write an external arena and
 baseline-drift status table (covering the Space, the Hugging Face blog report,
 `aidetectarena.com`, `DFBench/Leaderboard-Image-2025`, and the pinned Hub
-baseline revisions) to the workflow summary. Victor's personal website
+baseline revisions) to the workflow summary.
+
+Before uploading `docs/source-classify-space/` to `wiltodelta/ai-image-detector`,
+the workflow checks PyPI for a wheel that satisfies the demo's classifier
+requirement. If the wait step times out, the existing Space stays unchanged.
+Once the wheel is available, rerun the failed job.
+
+Victor's personal website
 (`wiltodelta/wiltodelta-app`, `/projects/raiw-source-classify/`) polls
 `wiltodelta/raiw-source-classify` via `release-refresh.yml`, imports `README.md`
 ("Model architecture" and "Evaluation") and `website-content.json`, and
@@ -124,7 +154,7 @@ installed clients. The private corpus, catalog, paths, hashes, embeddings, and
 feature caches are outside this flow.
 
 Prefer publishing frozen `.npz` releases directly on
-`wiltodelta/raiw-source-classify` (`v8`, `v9`, `v10`, ...); if a model-freeze release
+`wiltodelta/raiw-source-classify` (`v8`, `v9`, `v10`, `v11`, ...); if a model-freeze release
 is still created in `remove-ai-watermarks`, mark it as a pre-release so a model
 artifact cannot replace the latest package release in GitHub's release UI.
 Package publication and distribution jobs run only for
@@ -195,7 +225,7 @@ must update the skill in the same commit. User-facing install steps live in
 
 After the skill files reach the default branch:
 
-- `npx skills add wiltodelta/remove-ai-watermarks` installs from GitHub;
+- `npx skills add wiltodelta/remove-ai-watermarks --skill remove-ai-watermarks` installs from GitHub;
 - SkillsMP can index the public `SKILL.md`;
 - Claude Code users can run `/plugin marketplace add wiltodelta/remove-ai-watermarks`.
 

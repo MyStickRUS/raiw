@@ -564,6 +564,7 @@ and clock to be negative. Short trailing windows reuse preceding context,
 including AudioSeal windows. Status is `detected`,
 `not_detected`, or `unverified`, scoped to the pinned open model. Missing
 explicitly requested decoders, failed checks, and bounded whole-clip checks never become negatives.
+Perth returns zero confidence for a complete all-zero window without running inference.
 Pass `scheme="auto"` to scan every *installed* non-experimental compatible public decoder (`audioseal`, `wavmark`, `perth`, plus `silentcipher` when declared in a C2PA `soft-binding`) without failing when an optional decoder extra is absent or a clip is shorter than WavMark's 1-second minimum window, `scheme="wavmark"` for the pinned public WavMark model, `scheme="perth"` for public Perth v1, `scheme="silentcipher"` for the experimental
 SilentCipher-44k receiver, or `scheme="all"`
 for all named packaged decoders (including the experimental SilentCipher-44k receiver). The default on `identify_audio` and `remove_audio_invisible` is `"audioseal"`; `remove_audio_all` and `remove_audio_batch` default to `scheme="auto"`. WavMark also
@@ -758,7 +759,7 @@ It does not run lossy invisible regeneration by default.
 with the default `invisible_profile="auto"` (routing to `wan21-synthid` / `wan21-seedance` on eligible BF16 CUDA GPUs, or to native-resolution 2D `synthid` / `seedance` otherwise, with motion-compensated `temporal_stabilize=True` and `fps=DEFAULT_VIDEO_SYNTHID_FPS`, which is `None` to preserve native source frame rate). Select
 `invisible_profile="seedance"` for the Seedance texture-transfer
 recipe, or `invisible_profile="wan21-synthid"` / `"wan21-seedance"`
-on NVIDIA CUDA GPUs (or explicit Apple Silicon `device="mps"`) for full native-resolution 3D `Wan 2.1` video diffusion, and
+on NVIDIA CUDA GPUs or Apple Silicon MPS for full native-resolution 3D `Wan 2.1` video diffusion, and
 `invisible_quality="delivery"` (default) or `"master"` for their output encode.
 When `include_invisible=True` or `"auto"` is passed, `include_audio_invisible` defaults to `"auto"` (cleaning SynthID audio via 44.1 kHz DAC and compatible public audio watermarks when `[video,diffusion]` / `scipy` is installed, and falling back cleanly to stream-copy when absent; pass `include_audio_invisible=False` to keep source audio copied unchanged, or pass `include_audio_invisible=True` on visible/metadata-only runs to clean audio without regenerating video pixels; with `audio_scheme="auto"`, `audio_method="auto"`, `audio_allow_unverified=False`, `audio_allow_positive=False`, `audio_allow_quality_override=False`, `audio_streams=None`, or compatibility alias `audio_force=False`), and pass `encoder="software"` (`"auto"`, `"videotoolbox"`, or `"nvenc"`) on `remove_video_visible`, `remove_video_invisible`, `remove_video_all`, or `remove_video_batch` to select hardware-accelerated video encoding when supported. `include_audio_invisible=False` wins over `audio_vendor`. `audio_verify=None` (the default) skips the public decoders only on the inferred Google route; `True` always runs them. With `profile="auto"`, an unnamed model keeps its invisible layers: `remove_video_all` skips that stage and `remove_video_invisible` raises `UnknownVideoSourceError`. Name it with a profile or `source_vendor`, or pass `allow_unknown_source=True`. `remove_video_invisible` accepts `audio_streams`, and `VideoAudioStatus.caveats` explains copied tracks.
 These options also apply to `remove_video_batch(..., mode="all")`, where each `VideoBatchItem` also exposes `audio_verification_scope` and `audio_quality_passed`.
@@ -842,7 +843,7 @@ if result.remaining_metadata:
 `remove_video_invisible` supports MP4, MOV, M4V, MKV, WebM, AVI, and FLV. It regenerates the complete
 video through a VAE in bounded batches, shares one seeded latent-noise field
 across all frames, applies default motion-compensated optical-flow blending (`temporal_stabilize=True`) to suppress VAE inter-frame flicker (`fps=None` preserves native source FPS, VFR presentation timestamps, non-zero start offsets, and ISOBMFF video end durations), streams pixels to ffmpeg (`encoder="software"`, `"auto"`, `"videotoolbox"`, or `"nvenc"`), cleans SynthID or compatible audio tracks by default (`include_audio_invisible="auto"`, pass `include_audio_invisible=False` to copy audio unchanged), strips
-source metadata, and publishes atomically. `scan_video_marks` also accepts `frame_stride >= 1` for strided post-verification scans. The default output is
+source metadata, and publishes atomically. `scan_video_marks` also accepts `frame_stride >= 1` for strided post-verification scans and `identify_only=True` for bounded-probe plus local-window verification on long clips (used by `identify_video`). The default output is
 `input_clean.mp4`; a distinct same-container output is required.
 
 The returned `VideoInvisibleResult` includes output geometry, frame rate, frame
@@ -888,18 +889,19 @@ after success or failure.
 This API accepts owned SDR 8-bit and 10-bit HDR videos across all 7 supported containers with even dimensions. `device`
 accepts `auto`, `cuda`, `mps`, or `cpu`. The default output is
 `owned-label-cleaned_clean.mp4`; input and output must be
-distinct paths. The fixed profile uses the pinned SD VAE at a 512-pixel
-working grid, zero latent noise, and sigma-1 source-texture restoration. These
-settings are not exposed as tuning parameters.
+distinct paths. The Seedance profile uses the pinned SD VAE on an adaptive
+working grid with sigma-1 source-texture restoration. Software 1080×1920
+10-bit BT.709 SDR MP4 delivery also stabilizes and sharpens the reconstructed
+luma in a second pass, using the source as a motion reference.
 
 The returned `VideoSeedanceResult` extends `VideoInvisibleResult`
 with `profile` and `quality` (legacy `remove_video_seedance_experimental` and `VideoSeedanceExperimentalResult` remain available as compatibility aliases). Its PSNR and temporal residual
 measure the delivered native-size video. `visual_invisible_action` is
 `regenerated`; copied audio retains an `unverified` watermark status. There
 is no local CapCut detector or automatic external upload in this function.
-Positive-control/negative-output CapCut evidence for the fixed recipe is
-recorded in [the Seedance study](seedance-video-study.md). Fidelity loss can
-be visible and the measured outcome is not a per-file runtime verdict.
+The [Seedance study](seedance-video-study.md) records positive-control and
+negative-output CapCut evidence for specific archived outputs. Pixel
+regeneration can visibly change the video.
 
 The same recipe is integrated into the common pipeline:
 
@@ -922,31 +924,34 @@ unsupported containers fail their individual rows.
 Visible overlays must be removed separately, or disabled in the generator's
 official export, before calling the standalone pixel stage. The function does not locate
 or erase a visible `CapCut AI` label. Existing visible-removal APIs can precede
-it for their supported marks. `remove_video_all` runs the existing visible
-stage before the selected pixel stage. The CLI exposes the same choice through
-`--profile seedance`; all/batch mode also requires `--invisible`.
-`auto` remains the default.
+it for their supported marks. `remove_video_all` removes the supported compact
+`Ai` sparkle on portrait CapCut exports when the ByteDance C2PA credential
+verifies and the glyph recurs. With `include_invisible=True` and the default
+`invisible_profile="auto"`, this evidence also selects the Seedance family.
+The CLI mirrors this with `--invisible --profile auto`.
 
 On hosts with a hardware BF16-capable NVIDIA CUDA GPU (Ampere or newer; ROCm and
-emulated BF16 are excluded), or with explicit `device="mps"` on Apple Silicon
-(FP16 transformer; `profile="auto"` never selects MPS), `remove_video_wan`
+emulated BF16 are excluded) or Apple Silicon MPS (FP16 transformer with
+1024-token query-chunked attention, FP16 `256/192` tiled VAE, and `17/5`
+windows), `remove_video_wan`
 (and `profile="auto"`,
 `"wan21-synthid"`, or `"wan21-seedance"` in `remove_video_invisible`,
 `remove_video_all`, and `remove_video_batch`; legacy `remove_video_wan_experimental` and `VideoWanExperimentalResult` remain compatibility aliases) runs pinned Apache-2.0 3D `Wan 2.1`
 (`Wan-AI/Wan2.1-T2V-1.3B-Diffusers` at `0fad780a534b6463e45facd96134c9f345acfa5b`)
 at native resolution and exact frame timestamps on SDR 8-bit and 10-bit HDR
 clips across all 7 supported containers (`.mp4`, `.mov`, `.m4v`, `.mkv`,
-`.webm`, `.avi`, `.flv`), using 1080p-guided texture restoration above
-`1920 * 1080` and streaming clips exceeding `chunk_frames=193` across
-`overlap_frames=17` raised-cosine 3D causal windows directly to the encoder
+`.webm`, `.avi`, `.flv`), applying CIE Lab low-frequency color anchoring on all
+outputs, using 1080p-guided texture restoration above
+`1920 * 1080`, and streaming long clips across
+raised-cosine 3D causal windows directly to the encoder
 (pre-encoding `prompt_embeds` once so the T5 text encoder is freed before 3D
 denoising), returning `VideoWanResult` (which exposes `strength`
 alongside the compatible `noise_std` mirror). `profile="auto"` selects
-`wan21-seedance` on eligible BF16 CUDA sources (`>= 8 GiB` total VRAM, stepping
-down to 81-frame chunks on 1080p or `< 16 GiB` CUDA and skipping `UMT5-XXL` when
-the static prompt embedding is cached locally; `seedance` fallback on CPU/MPS)
+`wan21-seedance` on eligible BF16 CUDA (`>= 8 GiB` total VRAM, stepping
+down to 81-frame chunks on 1080p or `< 16 GiB` CUDA) or Apple Silicon MPS
+(`>= 16 GiB` host RAM, stepping down to `17/5` windows; `seedance` fallback on CPU or `< 16 GiB` MPS)
 when ByteDance/Seedance metadata or visible marks are present, and
-`wan21-synthid` (`synthid` fallback) otherwise. `wan21-synthid` uses `strength=0.38`
+`wan21-synthid` (`synthid` fallback) otherwise. `wan21-synthid` uses `strength=0.20`
 and `wan21-seedance` uses `strength=0.12` across the certified 20-step schedule. Both accept
 `quality="delivery"` or `"master"` and `seed`, reuse one loaded pipeline across
 batch items, and perform no runtime oracle verification. On the 2D `synthid` profile,
@@ -959,9 +964,9 @@ records `audio_verification_scope` and `audio_quality_passed` when
 | --- | --- | --- | --- | --- |
 | `synthid` | `[video,diffusion]`; `cpu`, `mps`, or `cuda` (`auto` picks `cuda` -> `mps` -> `cpu`) | `.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`; SDR 8-bit & 10-bit HDR | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Auto-scrubs mono/stereo/5.1/7.1 audio via 44.1 kHz 3-codebook DAC (`14 kHz` HF preservation; `audio.stream_action="processed"`, `watermark_status="unverified"`), including metadata-stripped clips when `invisible_profile="synthid"` |
 | `seedance` | `[video,diffusion]`; `cpu`, `mps`, or `cuda` | All 7 containers; SDR 8-bit & 10-bit HDR (even dimensions) | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Clean audio packets stream-copied byte-for-byte (`audio.stream_action="copied_if_present"`, ISOBMFF AAC priming `elst` preserved) |
-| `wan21-synthid` | `[video,diffusion]`; BF16 NVIDIA CUDA (`>= 8 GiB` VRAM) or explicit `device="mps"` | All 7 containers; SDR 8-bit & 10-bit HDR (`193`-frame causal chunks, `81`-frame on 1080p / `< 16 GiB`) | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Same 44.1 kHz DAC SynthID audio scrub as `synthid` |
-| `wan21-seedance` | `[video,diffusion]`; BF16 NVIDIA CUDA (`>= 8 GiB` VRAM) or explicit `device="mps"` | All 7 containers; SDR 8-bit & 10-bit HDR | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Clean audio packets stream-copied byte-for-byte |
-| `auto` (default) | `[video,diffusion]`; selects `wan21-*` on eligible BF16 CUDA, else 2D `synthid` / `seedance` | All 7 containers | Same container, VFR PTS, frame-count, and post-mux metadata checks | Copies audio on Seedance by default and can select DAC for recognized Google and Meta AI audio provenance |
+| `wan21-synthid` | `[video,diffusion]`; BF16 NVIDIA CUDA (`>= 8 GiB` VRAM) or Apple Silicon MPS (`>= 16 GiB` RAM under `auto`) | All 7 containers; SDR 8-bit & 10-bit HDR (`193`-frame causal chunks on CUDA, `81`-frame on 1080p / `< 16 GiB` CUDA, `17/5` on MPS) | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Same 44.1 kHz DAC SynthID audio scrub as `synthid` |
+| `wan21-seedance` | `[video,diffusion]`; BF16 NVIDIA CUDA (`>= 8 GiB` VRAM) or Apple Silicon MPS (`>= 16 GiB` RAM under `auto`) | All 7 containers; SDR 8-bit & 10-bit HDR | Exact frame count, per-frame VFR PTS, non-zero `start_pts`, terminal duration, `remaining_metadata == {}` | Clean audio packets stream-copied byte-for-byte |
+| `auto` (default) | `[video,diffusion]`; selects `wan21-*` on eligible BF16 CUDA or `>= 16 GiB` Apple Silicon MPS, else 2D `synthid` / `seedance` | All 7 containers | Same container, VFR PTS, frame-count, and post-mux metadata checks | Copies audio on Seedance by default and can select DAC for recognized Google and Meta AI audio provenance |
 
 ## Remove a supported visible video mark
 
@@ -1301,6 +1306,12 @@ The adapter does not retry. An explicit outer `rewrite_validator` retains the
 existing three-invocation policy; a document can contain multiple prose
 clusters. Request count therefore depends on the text and caller policy.
 
+The adapter sends the instruction as a separate `system` message.
+`wiltodelta/raiw-text-rewriter-12b` was trained with that instruction at the start
+of the user message, followed by a blank line and the passage. When you serve
+this model yourself, use a chat template that folds the system message into the
+user turn this way. Local generation does this automatically.
+
 `max_completion_tokens` is a positive integer, and `timeout` is a positive
 finite number of seconds. The base URL must be HTTP(S), without embedded
 credentials, query or fragment. The optional key is sent only in the
@@ -1345,7 +1356,8 @@ fixtures; actual Windows AI output has not been generated in this environment.
 
 The metadata cleaner preserves isolated `U+200B` between Thai word characters
 and inside recognized inline and fenced code. It also preserves paired
-`U+2060` word joiners around `U+00D7` or `U+00F7` between decimal digits.
+`U+2060` word joiners around `U+00D7` or `U+00F7` between decimal digits, and a
+single `U+2060` right after a hyphen between letters or digits (`LC-\u2060MS`).
 Recognized zero-width payloads take precedence over these context rules.
 The cleaner preserves ordinary non-breaking spaces (`U+00A0`), leading em,
 en and ideographic indentation, and ideographic spaces next to East Asian text.
@@ -1387,6 +1399,10 @@ prove semantic equivalence; review the result. All-caps terms, including
 sentence-initial acronyms, are treated as protected factual tokens. This is a
 conservative lexical heuristic, not general named-entity recognition.
 Numerical checks retain normalized occurrence counts, not only unique values.
+The checker also distinguishes selected approximate scales, such as
+`thousands of species` versus `countless species`, for the same literal items.
+It preserves occurrence counts of approximate dozen-scale phrases such as
+`several dozen` and `dozens of`, even when the item wording changes.
 An extra `two` is rejected even if `two` already occurs in the source. Whole
 cardinals and selected measurements/durations contribute one amount per mention;
 recurrence counts and service-marker indices are excluded from bare quantities.
@@ -1457,6 +1473,13 @@ actions, it rejects rewrites that make that same description a separate actor
 or recipient in an event involving the curator. It compares specific literal
 descriptions and action forms. Other appositions and general role or pronoun
 resolution remain outside the check.
+For selected English observation clauses, the verifier distinguishes noticing an
+incident from the incident occurring. It requires the same incident and literal
+location and allows an observation stated separately near the occurrence.
+For selected English before and after clauses, it also distinguishes sorting
+items from collecting them when both versions identify the same actor and items.
+For selected English verification obligations, it preserves whether the check
+takes place before, during or after the same stated event for the same actor.
 For selected English actions, the fact guard compares plans, attempts and
 completions when both versions name the same actor and object. A completed
 passive with an explicit actor can match an active clause. A separate shelter
@@ -1479,6 +1502,24 @@ synonyms can cause conservative refusals. Additive idioms such as
 "registration is required" versus "access without registration is impossible".
 The English requirement family includes `essential tool` and `essential instrument`
 wording alongside `indispensable`, and still checks added or omitted requirements.
+For selected English clauses with the same explicit actor and action, the guard
+also distinguishes `should` or `expected to` from `must` or `required to`.
+It also checks selected English instruction claims for an explicit collaboration
+when the recipient, providers, and instruction topic match.
+For matching English oversight tasks, it checks whether the stated actor is
+the whole group including a subgroup or the subgroup alone.
+For selected English maintenance claims, it distinguishes a process that helps
+from one that achieves the result through the same stated mechanism.
+For selected English handover statements with the same item and recipient, the
+guard checks whether `this step` precedes or follows the handover.
+For selected English `if` clauses, the same condition, actor, and work must
+retain the distinction between optional and asserted continuation.
+For selected English clauses with the same actor and action, the guard also
+checks that preparing to act and proceeding with the action stay distinct.
+It distinguishes a requirement to inspect an object for a defect from a
+requirement that the same object be free of that defect in selected English clauses.
+It also distinguishes checking for damage from checking for wear before
+returning the same object to storage.
 One paired English exception distinguishes selected technical capability from
 permission: `A calculator allows students to calculate totals` can become
 `A calculator enables students to compute totals`. The sentence-initial technical
@@ -1505,6 +1546,10 @@ and participant only when each has one explicit direction. Missing cues,
 different participant descriptions and mixed directions abstain. This does not
 establish general approval-actor or manner-to-event binding: retaining carefulness
 does not establish which action is performed carefully.
+Selected English gathering clauses preserve the difference between being
+east of a landmark and gathering in its eastern section. Selected effects keep
+the distinction between elimination and reduction when the cause and affected
+property match. These comparisons require an explicit, unambiguous match.
 Selected English/Russian numeric bounds and approximations must retain their
 kind and value: for example, `at least 20` can become `no fewer than 20`, but not
 `20`, `at most 20` or `more than 20`. Quantified `no fewer/more than` is a bound,
@@ -1631,8 +1676,9 @@ def process_document(input_path, output_path, review_document):
 ```
 
 The endpoint receives unlocked prose in order as JSON. A repair request
-also includes the rejected prose. The endpoint receives the prose verbatim,
-including its facts. Both requests specify the expected number of prose
+also includes the rejected prose. The adapter keeps leading bold Markdown
+step labels and their following spacing out of the request and restores them
+from the source. Both requests specify the expected number of prose
 slots. The adapter accepts that many strings in a JSON array, either
 directly or inside one `json` code block. The library keeps protected
 spans in the assembled document and the supplied reviewer
@@ -1641,13 +1687,81 @@ uses one POST. If the reviewer vetoes it, the configured correction adds
 at most one POST, excluding any requests the reviewer itself makes.
 Configuration, transport and credential handling match the passage API.
 
+The default `rewrite_style="standard"` allows sentences to split or merge
+inside each unlocked prose span. This is the mode selected by the Ollama
+CLI flag `--rewrite-spans`. Use `rewrite_style="sentence"` to preserve the
+source sentence separators.
+
 For the opt-in strict residual strategy, pass the callback mapping from
 `build_text_api_strict_residual_rewriter`. It uses a fixed-length sentence
 response, checks a rejected draft for sentences to restore locally, and makes at
-most one second request for verbatim retained sentences. That second request
-uses `residual_seed` and temperature 0.4. Every replacement in the second
-request must differ from its source and pass the sentence fact check. The
-assembled document must pass the whole-document guard.
+most one second request for sentences that reuse any unlocked source sentence
+or fail their individual fact checks. If a name is recognized only in the context of
+the original document, the retry can include its source sentence. The
+individual checks also run on a draft that
+passed the whole-document check. Adding only double quotation marks to a
+source sentence or introducing a terminal ellipsis triggers refinement.
+Set `initial_rewrite_style="standard"` to send whole unlocked spans in the
+first request. The model must preserve the sentence count in each span.
+The callback restores the source separators and uses the same repair,
+refinement, and validation as the default sentence mode.
+Before a second request, local repair can restore supported data-priority
+and accuracy wording or a matched qualifier about availability, safety rules,
+an announcement channel, mounting conditions, monitoring, a direction
+recommendation, or record handling.
+Matched inspection phrases can retain the tactile qualifier, and matched
+instrument checks can retain the original accuracy or precision claim.
+Matched co-location clauses can retain the named reference point and locality,
+including when a fronted location phrase drops the point of reference.
+Matched record clauses can retain clarity, verifiability, and the stated
+purpose and action scope. Matched clauses can also retain the storage humidity
+qualifier, the opening action before visual inspection, and whether smooth
+operation is described as efficient or productive.
+The strict fallback can recast a bounded `can still …, but …` sentence as a
+concession while keeping the literal capability and contrasting condition.
+It can recast a matched instrument check while keeping its stated outcome
+and preserve explicit causation in supported event-response clauses.
+Supported distribution and awareness clauses keep the stated distribution
+event and the original qualified examples when the strict fallback recasts them.
+Matched mandatory rechecks can move the purpose to the beginning while keeping
+the explicit repetition.
+Matched photography and research clauses can retain the original action,
+color variegation, or scientific accuracy. Matched optical fitting clauses
+can retain the original scope of the lens adjustment.
+Matched preservation clauses can retain the significance of an engineering
+practice and the historical accuracy or precision qualification.
+The corrected draft must pass the same sentence and document validation.
+The same literal repairs apply to refinement responses from either model.
+The primary response is repaired before the alternate model is considered.
+The checked repairs include restoring a missing leading bold step label and
+preserving a matched example qualifier about using a level.
+The second request uses `residual_seed` and
+temperature 0.4. For a copied or vetoed sentence in
+a valid second response, a local recast handles selected English tracking
+assurances, required two-setting tests, negative conditionals, unquoted
+contractions, unquoted incident descriptions with an explicit frequency,
+unquoted comparisons or lifting phrases with explicit timing, unquoted
+assurances that a battery is charged, and unquoted descriptions of a role
+in a relationship. It also supports selected unquoted statements that pair
+crucial timing with a required action or distinguish a direct benefit from
+a contribution to another outcome. Other bounded recasts preserve explicit
+preparation conditions, unobstructed terrain, and help offered to reduce costs.
+For selected comparisons tied to an imminent action, the recast repositions
+the connective while preserving the comparison, obligation and timing.
+Every final replacement must differ from its source and pass the sentence fact
+check. A verbatim copy with a model response label such as `Original:` also
+triggers refinement. Existing complete double-quoted or guillemet-quoted passages must keep
+their exact contents and order. For selected short attributions such as
+`He told them,`, the local recast changes the attribution while copying
+the original quotation and participants.
+The assembled document must pass the whole-document guard.
+
+Set `residual_fallback_model` to an alternate model on the same endpoint to
+allow one extra request if the primary refinement fails or leaves a copied or
+vetoed sentence. The alternate receives the same original sentences. The
+strategy keeps acceptable primary sentences, applies the same checks to
+alternate replacements, and tries the local recast for remaining sentences
+with a valid response. Omitting the parameter keeps the single-model strategy.
 
 ```python
 from remove_ai_watermarks import remove_text_invisible
@@ -1662,6 +1776,31 @@ callbacks = build_text_api_strict_residual_rewriter(
 remove_text_invisible(input_path, output_path, **callbacks)
 ```
 
+For OpenAI-compatible remote endpoints (such as OpenRouter) that require a
+top-level JSON object schema and benefit from LLM-backed semantic verification,
+use `build_text_api_verified_rewriter` (or standalone
+`build_text_api_semantic_validator`):
+
+```python
+import os
+from remove_ai_watermarks import remove_text_invisible
+from remove_ai_watermarks.text_api import build_text_api_verified_rewriter
+
+callbacks = build_text_api_verified_rewriter(
+    base_url="https://openrouter.ai/api/v1",
+    model="deepseek/deepseek-v4.1-flash-1017",
+    verifier_model="qwen/qwen4-max",
+    api_key=os.environ["OPENROUTER_API_KEY"],
+)
+remove_text_invisible(input_path, output_path, **callbacks)
+```
+
+`build_text_api_verified_rewriter` returns `document_rewriter`,
+`document_validator`, and `document_repairer`. If the semantic validator rejects
+the initial rewrite, its `reason` is passed to `document_repairer` for one
+targeted repair attempt. Set `use_heuristic_guard=True` to additionally apply
+`verify_text_rewrite_facts` before calling the LLM verifier.
+
 Set `rewrite_style="recast"` to ask the model to change sentence openings
 and clause structure in the initial draft. Repair requests still use
 the fidelity correction instruction. The default style is `"standard"`.
@@ -1672,6 +1811,9 @@ Whether a seed makes output repeatable depends on the endpoint.
 Set `rewrite_style="sentence"` to send all sentences in one request while
 requiring one replacement per sentence in the same order. The adapter uses a
 lightweight English sentence splitter and restores the original separators.
+For generation, it masks quoted numeric literals and restores them from
+the source. If a closing quote follows sentence-ending punctuation and
+precedes a new sentence, that sentence can occupy its own request slot.
 The caller still supplies the document reviewer.
 
 For an endpoint that supports array-shaped JSON Schema output, set
@@ -1749,9 +1891,11 @@ amount/unit pairs and masked as whole phrases by the local rewriters. This cover
 selected English/Russian units, case-sensitive symbols (`mW` differs from `MW`),
 registered square-unit forms, slash compounds whose atoms are all recognized,
 and the existing Russian duration adjectives. Numeric bounds include the unit
-when recognized. Symbol/word aliases can compare equal; arithmetic conversion
+when recognized. In a selected English comparison of two loads, a repeated
+unit can be implied or written out when the two literal locations, their amounts,
+and the stated material agree. Symbol/word aliases can compare equal; arithmetic conversion
 such as `1000 m` to `1 km` is not implemented. Prefix currencies, unknown units,
-unregistered products/powers, ambiguous unit words and source-to-role binding
+unregistered products/powers, ambiguous unit words and general source-to-role binding
 remain outside this check. Short unit symbols can be ambiguous; English `in`
 and Russian `г`/`с` are deliberately excluded. Quantity checks still do not
 prove semantic equivalence or protect every measurement expression.

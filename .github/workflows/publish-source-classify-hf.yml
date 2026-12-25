@@ -12,8 +12,16 @@ on:
     branches: [main]
     paths:
       - "docs/source-classify-hf/**"
+      - "docs/source-classify-space/**"
+      - "docs/ai-image-detector-bench-dataset/**"
       - "scripts/publish_source_classify_hf.py"
       - "scripts/templates/raiw-source-classify-sync-release.yml"
+      - "scripts/templates/raiw-source-classify/**"
+      - "src/remove_ai_watermarks/source_classify.py"
+      - "src/remove_ai_watermarks/_internal/forensic_124d.py"
+      - "src/remove_ai_watermarks/_internal/source_spectral.py"
+      - "src/remove_ai_watermarks/_internal/image_math.py"
+      - "src/remove_ai_watermarks/_internal/source_features_v4.py"
       - ".github/workflows/publish-source-classify-hf.yml"
   workflow_dispatch:
     inputs:
@@ -51,11 +59,13 @@ jobs:
             /pyproject.toml
             /uv.lock
             /docs/source-classify-hf
+            /docs/source-classify-space
+            /docs/ai-image-detector-bench-dataset
             /docs/ai-image-detector-leaderboard
             /scripts
             /src
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
 
@@ -129,6 +139,7 @@ jobs:
       - name: Sync Open AI Image Detector Leaderboard and audit external arenas
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
           RECOMPUTE: ${{ inputs.recompute_leaderboard }}
         run: |
@@ -152,6 +163,70 @@ jobs:
             --check-external-arenas \
             --summary-md weights/arena_summary.md
           cat weights/arena_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the classifier on PyPI before updating the demo
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          requirement=$(grep '^raiw-source-classify>=' docs/source-classify-space/requirements.txt)
+          until uv pip compile --no-cache --no-deps --only-binary :all: \
+            --default-index https://pypi.org/simple - <<< "$requirement"; do
+            echo "Waiting for $requirement on PyPI"
+            sleep 15
+          done
+
+      - name: Sync CPU demo Space on Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --with huggingface-hub python - <<'PYTHON'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          space_id = "wiltodelta/ai-image-detector"
+          api.create_repo(
+              repo_id=space_id,
+              repo_type="space",
+              space_sdk="gradio",
+              exist_ok=True,
+              private=False,
+          )
+          api.upload_folder(
+              folder_path="docs/source-classify-space",
+              repo_id=space_id,
+              repo_type="space",
+              commit_message=f"Sync CPU demo Space (GitHub {os.environ['SHA'][:7]})",
+          )
+          api.delete_repo(
+              repo_id="wiltodelta/raiw-source-classify",
+              repo_type="space",
+              missing_ok=True,
+          )
+          PYTHON
+
+      - name: Sync benchmark dataset manifest on Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --with huggingface-hub python - <<'PYTHON'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo_id = "wiltodelta/ai-image-detector-false-positives-bench"
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=False)
+          api.upload_folder(
+              folder_path="docs/ai-image-detector-bench-dataset",
+              repo_id=repo_id,
+              repo_type="dataset",
+              commit_message=f"Sync benchmark manifest (GitHub {os.environ['SHA'][:7]})",
+          )
+          PYTHON
 
       - name: Verify live GitHub repository and release asset
         env:

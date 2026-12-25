@@ -1119,6 +1119,9 @@ def generator_from_metadata(candidates: Iterable[str], scan: bytes = b"") -> str
             continue
         if app_generator := app_generator_from_metadata(cleaned):
             return app_generator
+        # Some camera exports prefix JSON with bare ASCII, without EXIF NUL padding.
+        if cleaned.startswith("ASCII{"):
+            cleaned = cleaned[5:]
         if structured_generator := _structured_generator_from_metadata(cleaned):
             return structured_generator
         if cleaned.startswith(("{", "[")):
@@ -1150,14 +1153,19 @@ def _structured_generator_from_metadata(value: str) -> str | None:
         if model and len(model) <= 200 and "\x00" not in model:
             return f"mflux ({model})"
         return "mflux"
+    from remove_ai_watermarks._internal.constants import AI_GENERATOR_TOKENS
+
+    generator = parsed_dict.get("Generator")
+    if isinstance(generator, str):
+        generator = generator.strip()
+        if generator.lower() in AI_GENERATOR_TOKENS:
+            return generator
     generation_params = parsed_dict.get("generationParams")
     if not isinstance(generation_params, dict):
         return None
     model_name = cast("dict[object, object]", generation_params).get("modelName")
     if not isinstance(model_name, str) or not model_name.strip() or len(model_name) > 200:
         return None
-    from remove_ai_watermarks._internal.constants import AI_GENERATOR_TOKENS
-
     normalized = model_name.strip()
     return normalized if any(token in normalized.lower() for token in AI_GENERATOR_TOKENS) else None
 
@@ -1635,6 +1643,7 @@ _C2PA_REPORT_KEYS: tuple[str, ...] = (
     "human_oversight",
     "c2pa_spec",
     "issuer",
+    "ai_issuer",
     "source_type",
     "actions",
     "synthid_watermark",
@@ -1933,6 +1942,8 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path, *, keep_standard: b
         attachment_exclusions.extend(["-map", f"-0:t:{ord_idx}"])
     kept_attachment_tags = ["-map_metadata:s:t", "0:s:t"] if total_attachments > len(c2pa_ords) else []
 
+    suffix = output_path.suffix.lower()
+    wav_exclusions = ["-map", "-0:v"] if suffix == ".wav" else []
     cmd = [
         ffmpeg,
         "-y",
@@ -1942,12 +1953,14 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path, *, keep_standard: b
         str(source_path),
         "-map",
         "0",
+        *wav_exclusions,
         *attachment_exclusions,
     ]
     # The bare form also blanks chapter titles, which only kept chapters need.
     drop_all = ["-map_metadata", "-1", *kept_attachment_tags, "-map_chapters", "-1"]
     drop_file_and_streams = ["-map_metadata:g", "-1", "-map_metadata:s", "-1", *kept_attachment_tags]
     kept = _ordinary_media_metadata_args(source_path) if keep_standard else []
+    audio_fallback_suffixes = {".mka", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".aac"}
     with atomic_video_output(output_path) as temporary_output:
 
         def run(extra: list[str]) -> subprocess.CompletedProcess[str]:
@@ -1972,6 +1985,12 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path, *, keep_standard: b
         if kept and (result.returncode != 0 or get_ai_metadata(temporary_output)):
             logger.warning("Ordinary tags could not be kept for %s; retrying without them", source_path)
             result = run([])
+        if suffix in audio_fallback_suffixes and (result.returncode != 0 or get_ai_metadata(temporary_output)):
+            logger.warning(
+                "Attached picture stream prevented clean strip for %s; retrying without video streams",
+                source_path,
+            )
+            result = run(["-map", "-0:v"])
         if result.returncode != 0:
             raise RuntimeError(f"ffmpeg failed to strip metadata from {source_path}: {result.stderr.strip()[:300]}")
     logger.info("Stripped container metadata via ffmpeg -> %s", output_path)
@@ -2962,8 +2981,11 @@ def platform_from_container_metadata(markers: dict[str, str]) -> str | None:
     """Map supported container/C2PA/TC260/audio marker text to its generating platform."""
     if not markers:
         return None
-    from remove_ai_watermarks._internal.c2pa import c2pa_vendor_platform, claim_generator_platform
+    from remove_ai_watermarks._internal.c2pa import c2pa_vendor_platform, claim_generator_platform, generating_issuer
     from remove_ai_watermarks._internal.constants import C2PA_SIGNER_PLATFORM_BY_ORG
+
+    if "ai_issuer" in markers:
+        markers = {**markers, "issuer": generating_issuer(markers)}
 
     for key in ("claim_generator", "ai_tool", "ai_disclosure"):
         if (val := markers.get(key, "")) and (platform := (claim_generator_platform(val) or c2pa_vendor_platform(val))):

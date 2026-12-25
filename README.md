@@ -1,20 +1,45 @@
 # Remove AI Watermarks
 
-Remove AI provenance marks from images, video, and audio you generated yourself:
+By [Victor Kuznetsov](https://wiltodelta.com/) · [project page](https://wiltodelta.com/projects/remove-ai-watermarks/) · hosted at [raiw.cc](https://raiw.cc).
 
-- known visible labels such as the Google Gemini sparkle watermark and vendor text marks;
-- invisible pixel watermarks through direct local-format disruption or diffusion regeneration;
-- compatible public audio watermarks, with source and saved-output decoder checks;
-- C2PA, EXIF, XMP, IPTC, and related AI metadata.
+Check provenance and remove AI watermarks from images, video, audio, and text you generated or edited.
+
+- [Check where an image came from](https://github.com/wiltodelta/remove-ai-watermarks/blob/main/docs/cli.md#inspect-an-image) with `identify`. It reads the file without changing it.
+- [Inspect or strip AI metadata](https://github.com/wiltodelta/remove-ai-watermarks/blob/main/docs/cli.md#strip-ai-metadata) with `metadata --check` or `metadata --remove -o copy.png`. Always specify an output path to keep the original.
+- [Remove a visible AI label](https://github.com/wiltodelta/remove-ai-watermarks/blob/main/docs/cli.md#remove-known-visible-marks) such as the Gemini sparkle, or [choose a command for your file](https://github.com/wiltodelta/remove-ai-watermarks#choose-what-you-want-to-do).
+
+## Try a read-only check
+
+Use Python 3.11 through 3.14 in a fresh virtual environment and an empty directory.
+The base package includes Pillow. This example creates a blank PNG with a sample
+generation tag, then reads it back.
+
+```bash
+python -m pip install remove-ai-watermarks
+python -c "from PIL import Image, PngImagePlugin
+info = PngImagePlugin.PngInfo()
+info.add_text('parameters', 'Steps: 20, Sampler: Euler')
+Image.new('RGB', (64, 64)).save('sample.png', pnginfo=info)"
+remove-ai-watermarks identify sample.png
+```
+
+Look for `Embedded generation parameters`. The verdict comes from the tag we
+added. Run `remove-ai-watermarks identify image.png` on your own file next.
+An unknown origin means the installed checks found no conclusive signal.
+
+| Task | Package | Hardware or tools |
+| --- | --- | --- |
+| Read or strip image metadata | `remove-ai-watermarks` | CPU |
+| Detect or remove visible image labels | `remove-ai-watermarks[visible]` | CPU |
+| Process visible video labels | `remove-ai-watermarks[video]` | CPU, bundled FFmpeg on supported platforms |
+| Check compatible AudioSeal marks | `remove-ai-watermarks[audio-detect]` | ffmpeg and ffprobe |
+| Regenerate images to remove invisible marks | `remove-ai-watermarks[qwen-zimage]` | NVIDIA GPU with CUDA |
+
+See [installation modes](https://github.com/wiltodelta/remove-ai-watermarks#installation-modes) for other detectors and model requirements, or [install the agent skill](https://github.com/wiltodelta/remove-ai-watermarks/blob/main/docs/agent-skill.md#install).
 
 | Before | After |
 | --- | --- |
 | ![Image with a visible Gemini watermark](https://raw.githubusercontent.com/wiltodelta/remove-ai-watermarks/main/demo_banana_before.png) | ![Image after visible watermark removal](https://raw.githubusercontent.com/wiltodelta/remove-ai-watermarks/main/demo_banana_after.png) |
-
-```bash
-uv tool install "remove-ai-watermarks[visible]"   # CLI for visible marks and metadata
-npx skills add wiltodelta/remove-ai-watermarks    # agent skill for Claude Code, Codex, Cursor, and other agents
-```
 
 Video support covers provenance identification, complete visible-plus-metadata
 cleaning, directory batches, visible AI video marks (including Sora, Veo,
@@ -26,7 +51,15 @@ regeneration for video SynthID and Seedance removal.
 > [raiw.cc](https://raiw.cc) runs this library as a hosted service, with the GPU
 > included and nothing to install. Visible mark and metadata removal at Standard
 > output up to 12 MP are free there; original resolution above 12 MP and invisible
-> watermark removal are paid. [Project page](https://wiltodelta.com/projects/raiw/) · by [Victor Kuznetsov](https://wiltodelta.com/).
+> watermark removal are paid. A hosted [REST API with OpenAPI 3.1 docs](https://raiw.cc/api)
+> for images, video, audio, and text is also available by request. [Project page](https://wiltodelta.com/projects/raiw/) · by [Victor Kuznetsov](https://wiltodelta.com/).
+
+> **Standalone open-weight models (Apache-2.0, usable without this library):**
+>
+> | Model | Key capability | Quick start | Links |
+> | --- | --- | --- | --- |
+> | **AI Image Detector & 10-Provider Classifier** (`61 MB` CPU ONNX, no PyTorch) | Open-set 10-provider + version attribution, `0.0%` FPR on 200 non-AI traps (screenshots, diagrams, scans, camera photos) | `pip install raiw-source-classify` | [GitHub](https://github.com/wiltodelta/raiw-source-classify) · [HF Model](https://huggingface.co/wiltodelta/raiw-source-classify) · [CPU Demo](https://huggingface.co/spaces/wiltodelta/ai-image-detector) · [20-Detector Leaderboard](https://huggingface.co/spaces/wiltodelta/ai-image-detector-leaderboard) · [578-Image Dataset](https://huggingface.co/datasets/wiltodelta/ai-image-detector-false-positives-bench) · [Replicate](https://replicate.com/wiltodelta/ai-image-detector) |
+> | **AI Text Humanizer** (`Gemma-4-12B` & compact `E4B`, 9 languages) | 1-shot factual prose rewriter preserving numbers, dates, and Markdown lists (`0.991` Non-EN NLI, `18/18` API exact numbers) | `ollama run wiltodelta/ai-text-humanizer` | [Ollama](https://ollama.com/wiltodelta/ai-text-humanizer) · [GitHub](https://github.com/wiltodelta/ai-text-humanizer) · [HF GGUF](https://huggingface.co/wiltodelta/ai-text-humanizer) · [ZeroGPU Demo](https://huggingface.co/spaces/wiltodelta/ai-text-humanizer) · [Leaderboard](https://huggingface.co/spaces/wiltodelta/ai-text-humanizer-leaderboard) · [Benchmark Dataset](https://huggingface.co/datasets/wiltodelta/ai-text-humanizer-bench) |
 
 [![PyPI](https://img.shields.io/pypi/v/remove-ai-watermarks?logo=pypi&logoColor=white)](https://pypi.org/project/remove-ai-watermarks/)
 [![Python](https://img.shields.io/pypi/pyversions/remove-ai-watermarks?logo=python&logoColor=white)](https://pypi.org/project/remove-ai-watermarks/)
@@ -235,6 +268,10 @@ remove-ai-watermarks video visible dola.mp4 --mark dola -o dola_clean.mp4
 remove-ai-watermarks video visible hailuo.mp4 --mark hailuo -o hailuo_clean.mp4
 remove-ai-watermarks video visible kling.mp4 --mark kling -o kling_clean.mp4
 ```
+
+For portrait exports with verified CapCut C2PA, the video path recognizes the
+standalone `Ai` sparkle. With `--invisible --profile auto`, it also selects the
+Seedance pixel profile for that export.
 
 This path scans the complete sequence before changing pixels. It accepts only a
 mark that repeats at a stable position across adjacent frames, then reuses the
@@ -454,15 +491,18 @@ Visible mark support includes:
   Yuanbao, Dola, WorkBuddy, Baidu, LiblibAI's bottom-center wordmark and compact
   top-left pill, RunningHub, MindVideo AI, Higgsfield AI, CapCut AI, and
   Jianying AI (`剪映AI`) labels;
+- the Meta AI wordmark, Dreamina badge and wordmark, TikTok `AI-generated` pill,
+  and vivo's top-right sparkle `AI` badge;
 - calibrated Microsoft top-right white and beige AI-badge layouts;
-- calibrated Italian, Korean, Russian, English, Spanish, and French Samsung
-  Galaxy AI disclosures;
+- calibrated Italian, Korean, Russian, English, Spanish, French, and Japanese
+  Samsung Galaxy AI disclosures;
 - a generic brand-less bottom-right `AI生成` fallback for OS/gallery-level
   AI-edit stamps that carry no vendor wordmark of their own (vivo and Xiaomi
   Gallery confirmed); synthetic-only calibration, weaker evidence than the
   vendor-tuned detectors above;
 - the OpenArt and Genspark center-frame marks, placed at the frame center rather
-  than a corner (provisional calibration; see the supported-signals matrix).
+  than a corner (provisional calibration; see the supported-signals matrix), and
+  Genspark's small bottom-right copy.
 
 Metadata and provenance inspection covers C2PA, EXIF, XMP, IPTC, common
 generator parameters in image and video containers, China TC260 AIGC labels,
@@ -561,7 +601,7 @@ stripping, and diffusion usage.
 Coding agents can install the published skill and drive this CLI:
 
 ```bash
-npx skills add wiltodelta/remove-ai-watermarks
+npx skills add wiltodelta/remove-ai-watermarks --skill remove-ai-watermarks
 ```
 
 Claude Code can add this repository as a plugin marketplace:

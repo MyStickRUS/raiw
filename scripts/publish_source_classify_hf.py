@@ -34,6 +34,7 @@ from remove_ai_watermarks import source_classify as _sc  # noqa: E402
 CONFIG_FILE = _sc.CONFIG_FILE
 MODEL_FILE = _sc.MODEL_FILE
 HUB_REPO = _sc.WEIGHTS_REPO
+HUB_ALIAS_REPOS = ("wiltodelta/ai-image-detector",)
 GITHUB_REPO = _sc.GITHUB_WEIGHTS_REPO
 GITHUB_DEFAULT_RELEASE_TAG = _sc.GITHUB_WEIGHTS_TAG
 _verify_sha256 = _sc._verify_sha256
@@ -42,20 +43,30 @@ log = logging.getLogger(__name__)
 
 UPSTREAM_REPO = "wiltodelta/remove-ai-watermarks"
 GITHUB_DESCRIPTION = (
-    "Open-set 10-provider AI image source-pipeline and synthetic-image classifier "
-    "(CPU ONNX + 512-d pixel forensics, pickle-free weights). Not a SynthID detector. "
-    "By Victor Kuznetsov."
+    "AI image detector and open-set 10-provider source-pipeline classifier "
+    "(0% FPR, 61 MB CPU ONNX + 512-d pixel forensics, Apache-2.0, pickle-free). "
+    "Not a SynthID detector. By Victor Kuznetsov."
 )
 GITHUB_HOMEPAGE = f"https://huggingface.co/{HUB_REPO}"
 GITHUB_TOPICS = (
+    "ai-image-detector",
     "ai-image-detection",
+    "ai-detector",
+    "ai-generated-image-detection",
+    "synthetic-image-detection",
+    "deepfake-detection",
     "image-forensics",
     "source-attribution",
-    "synthetic-image-detection",
     "open-set-classification",
     "onnx",
     "onnxruntime",
+    "transformers",
+    "huggingface",
     "computer-vision",
+    "cpu",
+    "docker",
+    "python",
+    "c2pa",
 )
 GITHUB_GITIGNORE = "__pycache__/\n*.py[cod]\n.venv/\n*.npz\n.DS_Store\nbenchmark_cache/\n"
 RETIRED_HUB_REPOS = (
@@ -70,18 +81,93 @@ RETIRED_FILES = (
     "multi-provider-source-v5.npz",
 )
 CARD_DIR = REPO_ROOT / "docs" / "source-classify-hf"
+GITHUB_TEMPLATE_DIR = REPO_ROOT / "scripts" / "templates" / "raiw-source-classify"
 GITHUB_WORKFLOW_TEMPLATE = REPO_ROOT / "scripts" / "templates" / "raiw-source-classify-sync-release.yml"
 GITHUB_WORKFLOW_REL = ".github/workflows/sync-release.yml"
+GITHUB_DOCKER_WORKFLOW_REL = ".github/workflows/docker.yml"
+GITHUB_PYPI_WORKFLOW_REL = ".github/workflows/pypi.yml"
+GITHUB_REPLICATE_WORKFLOW_REL = ".github/workflows/replicate.yml"
 TRACKED_CARD_FILES = (
     "README.md",
+    "benchmark-card.png",
     "metrics.json",
     "website-content.json",
     "infer.py",
     "benchmark.py",
     "demo.ipynb",
+    "configuration_raiw_source_classify.py",
+    "image_processing_raiw_source_classify.py",
+    "modeling_raiw_source_classify.py",
+    "preprocessor_config.json",
+)
+STANDALONE_TEMPLATE_MAP: dict[str, Path] = {
+    "pyproject.toml": GITHUB_TEMPLATE_DIR / "pyproject.toml",
+    "action.yml": GITHUB_TEMPLATE_DIR / "action.yml",
+    "Dockerfile": GITHUB_TEMPLATE_DIR / "Dockerfile",
+    "cog.yaml": GITHUB_TEMPLATE_DIR / "cog.yaml",
+    "predict.py": GITHUB_TEMPLATE_DIR / "predict.py",
+    GITHUB_DOCKER_WORKFLOW_REL: GITHUB_TEMPLATE_DIR / "docker.yml",
+    GITHUB_PYPI_WORKFLOW_REL: GITHUB_TEMPLATE_DIR / "pypi.yml",
+    GITHUB_REPLICATE_WORKFLOW_REL: GITHUB_TEMPLATE_DIR / "replicate.yml",
+    "fiftyone_plugin/fiftyone.yml": GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "fiftyone.yml",
+    "fiftyone_plugin/__init__.py": GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "__init__.py",
+    "raiw_source_classify/__init__.py": GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "__init__.py",
+    "raiw_source_classify/_compat.py": GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "_compat.py",
+    "raiw_source_classify/cli.py": GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "cli.py",
+    "raiw_source_classify/server.py": GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "server.py",
+    "raiw_source_classify/_internal/__init__.py": (
+        GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "_internal" / "__init__.py"
+    ),
+    "examples/filter_hf_dataset.py": GITHUB_TEMPLATE_DIR / "examples" / "filter_hf_dataset.py",
+    "examples/fiftyone.ipynb": GITHUB_TEMPLATE_DIR / "examples/fiftyone.ipynb",
+    "fiftyone_plugin/README.md": GITHUB_TEMPLATE_DIR / "fiftyone_plugin/README.md",
+    "fiftyone_plugin/grid.png": GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "grid.png",
+    "fiftyone_plugin/sorted.png": GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "sorted.png",
+    "examples/fiftyone_tagger.py": GITHUB_TEMPLATE_DIR / "examples" / "fiftyone_tagger.py",
+}
+STANDALONE_SOURCE_MAP: dict[str, Path] = {
+    "raiw_source_classify/source_classify.py": _REPO_SRC / "remove_ai_watermarks" / "source_classify.py",
+    "raiw_source_classify/_internal/forensic_124d.py": (
+        _REPO_SRC / "remove_ai_watermarks" / "_internal" / "forensic_124d.py"
+    ),
+    "raiw_source_classify/_internal/source_spectral.py": (
+        _REPO_SRC / "remove_ai_watermarks" / "_internal" / "source_spectral.py"
+    ),
+    "raiw_source_classify/_internal/image_math.py": (
+        _REPO_SRC / "remove_ai_watermarks" / "_internal" / "image_math.py"
+    ),
+    "raiw_source_classify/_internal/source_features_v4.py": (
+        _REPO_SRC / "remove_ai_watermarks" / "_internal" / "source_features_v4.py"
+    ),
+}
+_STANDALONE_IMPORT_REWRITES: tuple[tuple[str, str], ...] = (
+    (
+        "from remove_ai_watermarks._internal.utils import model_cache_dir, staged_sibling",
+        "from raiw_source_classify._compat import model_cache_dir, staged_sibling",
+    ),
+    (
+        "from remove_ai_watermarks.optional_deps import module_available",
+        "from raiw_source_classify._compat import module_available",
+    ),
+    (
+        "from remove_ai_watermarks import image_io",
+        "from raiw_source_classify import _compat as image_io",
+    ),
+    (
+        "from remove_ai_watermarks._internal.",
+        "from raiw_source_classify._internal.",
+    ),
 )
 PUBLIC_FILES = (*TRACKED_CARD_FILES, CONFIG_FILE, MODEL_FILE)
-GITHUB_TRACKED_FILES = (*TRACKED_CARD_FILES, CONFIG_FILE, "LICENSE", ".gitignore", GITHUB_WORKFLOW_REL)
+GITHUB_TRACKED_FILES = (
+    *TRACKED_CARD_FILES,
+    CONFIG_FILE,
+    "LICENSE",
+    ".gitignore",
+    GITHUB_WORKFLOW_REL,
+    *STANDALONE_TEMPLATE_MAP,
+    *STANDALONE_SOURCE_MAP,
+)
 WEBSITE_SECTIONS = ("## Model architecture", "## Evaluation")
 FORBIDDEN_VISITOR_COPY = (
     "<",
@@ -153,6 +239,14 @@ def _build_hub_config(
     resolved_tag = github_release_tag or str(metrics.get("github_release_tag") or GITHUB_DEFAULT_RELEASE_TAG)
     return {
         "model_type": "raiw-source-classify",
+        "architectures": ["RaiwSourceClassifyForImageClassification"],
+        "auto_map": {
+            "AutoConfig": "configuration_raiw_source_classify.RaiwSourceClassifyConfig",
+            "AutoImageProcessor": "image_processing_raiw_source_classify.RaiwSourceClassifyImageProcessor",
+            "AutoModelForImageClassification": "modeling_raiw_source_classify.RaiwSourceClassifyForImageClassification",
+        },
+        "id2label": {"0": "human", "1": "ai"},
+        "label2id": {"human": 0, "ai": 1},
         "schema": metrics["schema"],
         "artifact_file": metrics["artifact_file"],
         "artifact_sha256": metrics["artifact_sha256"],
@@ -160,7 +254,8 @@ def _build_hub_config(
         "stacked_stage2_dimension": metrics["stacked_stage2_dimension"],
         "providers": [cls for cls in classes if cls != "unknown"],
         "abstain_label": "unknown",
-        "library_name": "onnx",
+        "library_name": "transformers",
+        "runtime": "onnxruntime",
         "package": "remove-ai-watermarks[source-classify]",
         "github_repo": GITHUB_REPO,
         "github_release_tag": resolved_tag,
@@ -212,21 +307,45 @@ def stage_release(
     )
 
 
+def _rewrite_standalone_source(rel_name: str, source_text: str) -> str:
+    """Rewrite internal package imports so staged files run without ``remove_ai_watermarks``."""
+    import re
+
+    rewritten = source_text
+    for old, new in _STANDALONE_IMPORT_REWRITES:
+        rewritten = rewritten.replace(old, new)
+    if re.search(r"^\s*(?:from|import)\s+remove_ai_watermarks\b", rewritten, re.MULTILINE):
+        raise SystemExit(f"standalone rewrite left remove_ai_watermarks import in {rel_name}")
+    return rewritten
+
+
 def stage_github_repo(
     dest: Path,
     *,
     github_release_tag: str | None = None,
 ) -> None:
-    """Stage the lightweight public GitHub repository tree (weights stay in GitHub Releases)."""
+    """Stage the standalone public GitHub repository tree (weights stay in GitHub Releases)."""
+    extra_sources: dict[str, Path] = {
+        "LICENSE": REPO_ROOT / "LICENSE",
+        GITHUB_WORKFLOW_REL: GITHUB_WORKFLOW_TEMPLATE,
+        **STANDALONE_TEMPLATE_MAP,
+    }
     _stage_card_bundle(
         dest,
-        {
-            "LICENSE": REPO_ROOT / "LICENSE",
-            GITHUB_WORKFLOW_REL: GITHUB_WORKFLOW_TEMPLATE,
-        },
+        extra_sources,
         github_release_tag=github_release_tag,
         strip_frontmatter=True,
     )
+    missing_src = [str(path) for path in STANDALONE_SOURCE_MAP.values() if not path.is_file()]
+    if missing_src:
+        raise SystemExit(f"missing standalone runtime files: {', '.join(missing_src)}")
+    for rel_name, src_path in STANDALONE_SOURCE_MAP.items():
+        out_path = dest / rel_name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            _rewrite_standalone_source(rel_name, src_path.read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
     (dest / ".gitignore").write_text(GITHUB_GITIGNORE, encoding="utf-8")
 
 
@@ -254,13 +373,14 @@ def sync_github_checkout(
 
 
 def publish(stage: Path, *, token: str, message: str, dry_run: bool = False) -> str:
-    """Upload the exact staged allowlist, delete retired weights/repos, and return the Hub revision."""
+    """Upload the exact staged allowlist to Hub repos, delete retired weights/repos, and return the primary revision."""
+    target_repos = (HUB_REPO, *HUB_ALIAS_REPOS)
     if dry_run:
         staged_files = sorted(path.name for path in stage.iterdir() if path.is_file())
         log.info(
             "dry-run: staged %s for %s (allow=%s, delete=%s)",
             staged_files,
-            HUB_REPO,
+            list(target_repos),
             list(PUBLIC_FILES),
             list(RETIRED_FILES),
         )
@@ -269,29 +389,33 @@ def publish(stage: Path, *, token: str, message: str, dry_run: bool = False) -> 
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
-    log.info("HF API request: create_repo repo_id=%s repo_type=model private=False", HUB_REPO)
-    api.create_repo(HUB_REPO, repo_type="model", exist_ok=True, private=False)
-    log.info(
-        "HF API request: upload_folder repo_id=%s allow_patterns=%s delete_patterns=%s message=%r",
-        HUB_REPO,
-        list(PUBLIC_FILES),
-        list(RETIRED_FILES),
-        message,
-    )
-    commit = api.upload_folder(
-        folder_path=str(stage),
-        repo_id=HUB_REPO,
-        repo_type="model",
-        commit_message=message,
-        allow_patterns=list(PUBLIC_FILES),
-        delete_patterns=list(RETIRED_FILES),
-    )
-    oid = getattr(commit, "oid", "") or ""
-    log.info("HF API response: upload_folder repo_id=%s oid=%s", HUB_REPO, oid or "(unchanged)")
+    primary_oid = ""
+    for repo_id in target_repos:
+        log.info("HF API request: create_repo repo_id=%s repo_type=model private=False", repo_id)
+        api.create_repo(repo_id, repo_type="model", exist_ok=True, private=False)
+        log.info(
+            "HF API request: upload_folder repo_id=%s allow_patterns=%s delete_patterns=%s message=%r",
+            repo_id,
+            list(PUBLIC_FILES),
+            list(RETIRED_FILES),
+            message,
+        )
+        commit = api.upload_folder(
+            folder_path=str(stage),
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=message,
+            allow_patterns=list(PUBLIC_FILES),
+            delete_patterns=list(RETIRED_FILES),
+        )
+        oid = getattr(commit, "oid", "") or ""
+        log.info("HF API response: upload_folder repo_id=%s oid=%s", repo_id, oid or "(unchanged)")
+        if repo_id == HUB_REPO:
+            primary_oid = oid
     for retired_repo in RETIRED_HUB_REPOS:
         log.info("HF API request: delete_repo repo_id=%s repo_type=model missing_ok=True", retired_repo)
         api.delete_repo(retired_repo, repo_type="model", missing_ok=True)
-    return oid
+    return primary_oid
 
 
 def _run_checked(

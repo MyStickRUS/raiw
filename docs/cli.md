@@ -16,7 +16,7 @@ defaults. This page focuses on choosing the right command.
 | `metadata` and metadata-only `identify` | Default package |
 | `classify-source` | `remove-ai-watermarks[source-classify]` |
 | `text invisible` and `text all --invisible`, default backend | `remove-ai-watermarks[text]` |
-| Text regeneration with an explicit Apple silicon MLX checkpoint | `remove-ai-watermarks[text-mlx]` |
+| Text regeneration with Apple silicon MLX (default `wiltodelta/raiw-text-rewriter-12b-mlx-4bit`) | `remove-ai-watermarks[text-mlx]` |
 | Text regeneration with a locally installed model served by Ollama | `remove-ai-watermarks[text-api]` |
 | Visible signals in `identify` | `remove-ai-watermarks[visible]` (`pixels` is the minimal runtime) |
 | Open DWT-DCT signals in `identify` | `remove-ai-watermarks[detect]` |
@@ -74,7 +74,8 @@ inputs shorter than its model window remain unverified. The same `wavmark`
 route separately checks the published OpenVoice default message at native
 samples 0 and 32000. JSON labels these readings `framing="openvoice-default"`
 and records their native `decoder_sample_rate`. Custom messages and
-shifted/resampled framing are outside this receiver. SilentCipher-44k uses
+shifted/resampled framing are outside this receiver. Perth reports complete
+all-zero windows as negative with zero confidence. SilentCipher-44k uses
 three-second windows and an experimental consistency threshold, with exhaustive
 phase search. Shorter sources stay unverified; CPU decoding can be slow.
 Its JSON `decoder_sample_rate` is 44100 even for 16 kHz input. Neither negative
@@ -408,9 +409,12 @@ container with compatible public decoders, or `--invisible` (`--no-invisible` is
 the default) with `--invisible-scheme` (`auto`, `videoseal`, `pixelseal`, or
 `chunkyseal`) to inspect video frames for blind public-model watermarks and
 include `invisible_detections` (`remove-ai-watermarks[video-detect]`) plus a
-suggested `recommended_recipe` when signals are detected. A result with no signals is reported as unknown,
-not clean, because proprietary pixel watermarks have no public local decoder.
-`--no-visible` performs metadata-only inspection (or metadata + audio when `--audio` is set).
+suggested `recommended_recipe` when signals are detected. The text report
+displays the status under `Public frame watermark checks` or shows `not checked`
+when disabled. Proprietary frame watermarks such as Seedance, Meta Content Seal,
+and SynthID remain unverified locally, including when a public decoder returns
+`not_detected`. An overall verdict of `unknown` means the enabled local checks
+found no supported signals. Use `--no-visible` to skip the visible-mark scan.
 The text report lists invisible watermark hints; JSON exposes them as
 `invisible_watermark_hints`. These name C2PA-declared watermark schemes,
 supported SynthID metadata, or Amazon Nova Reel from Bedrock video provenance.
@@ -445,7 +449,10 @@ remove-ai-watermarks video batch ./videos --invisible --profile seedance
 ```
 
 The complete pipeline runs supported visible-mark removal before this pixel
-stage. Unsupported visible overlays still require separate preparation.
+stage. For portrait exports with verified CapCut C2PA and the recurring
+standalone `Ai` sparkle, `--invisible --profile auto` removes the visible glyph
+and selects the Seedance family. Unsupported visible overlays still require
+separate preparation.
 `--profile seedance` requires `--invisible` in all/batch mode.
 The batch keeps one VAE runtime across files and reports unsupported containers
 as per-file failures.
@@ -507,11 +514,13 @@ and explicit Saurashtra conjuncts. The cleaner also
 preserves isolated `U+200B` between Thai word characters or within recognized
 inline and fenced code, contextual `U+00AD` discretionary hyphens within words,
 paired `U+2060` word joiners around multiplication or division signs between
-decimal digits, and `U+034F` combining grapheme joiners that block canonical
+decimal digits, a single `U+2060` right after a hyphen between letters or
+digits, and `U+034F` combining grapheme joiners that block canonical
 mark reordering. The complete Windows AI watermark sequence is removed before
 classifying its neighbors. Recognized binary and StegCloak streams take
 precedence over the contextual rules for `U+200B`, `U+00AD` and `U+2060`.
-File I/O retains LF, CRLF and CR line endings.
+File I/O retains LF, CRLF and CR line endings. `text invisible` also preserves a
+leading UTF-8 byte order mark.
 The cleaner preserves ordinary non-breaking spaces (`U+00A0`), leading em,
 en and ideographic indentation, and ideographic spaces next to East Asian text.
 Single selectors in registered standardized and ideographic variation pairs
@@ -537,9 +546,11 @@ remove-ai-watermarks text all article.md -o article_clean.md --invisible --seed 
 ```
 
 Apple silicon callers can install `remove-ai-watermarks[text-mlx]` and select
-`--rewriter-backend mlx --rewriter-model /path/to/local-mlx-checkpoint` with either
+`--rewriter-backend mlx` (defaulting to `wiltodelta/raiw-text-rewriter-12b-mlx-4bit`,
+or pass `--rewriter-model /path/to/local-mlx-checkpoint` to override) with either
 `text invisible` or `text all --invisible`. The default backend remains
-`transformers`; `--rewriter-model` also accepts a Hugging Face model ID. MLX uses
+`transformers` (default model `wiltodelta/raiw-text-rewriter-12b`, `bfloat16`);
+`--rewriter-model` also accepts any Hugging Face model ID. MLX uses
 the same fact/placeholder guards and requires an explicit clean generation stop.
 Its availability does not certify a model's semantic fidelity or watermark removal.
 
@@ -556,13 +567,82 @@ array and checks the assembled document's facts before writing. It uses one
 request and accepts only an HTTP loopback address. Set `--ollama-url` for a
 different loopback port. The server must support structured array output and
 serve the named model. The same options work with `text all --invisible`.
+Set `--ollama-timeout` to a positive number of seconds for each request
+on slower local models or longer documents. The default is 185 seconds.
 `--allow-partial` permits unchanged prose slots from a valid Ollama response.
 A malformed response or failed document fact check aborts before writing.
 
+To use an explicit OpenAI-compatible Chat Completions API endpoint (such as
+OpenRouter) with LLM-backed semantic verification and one targeted repair pass,
+install `remove-ai-watermarks[text-api]` and select `--rewriter-backend api`:
+
+```bash
+remove-ai-watermarks text invisible article.md -o article_clean.md \
+  --rewriter-backend api \
+  --api-url https://openrouter.ai/api/v1 \
+  --api-key-env OPENROUTER_API_KEY \
+  --rewriter-model deepseek/deepseek-v4.1-flash-1017 \
+  --verifier-model qwen/qwen4-max
+```
+
+Both `--api-url` and `--rewriter-model` are required when `--rewriter-backend api`
+is selected. `--api-key-env` names the environment variable holding the bearer
+token (never passed on the command line or logged). `--verifier-model` selects
+the model used for strict JSON-schema factual-fidelity verification (defaulting
+to `--rewriter-model`; pass a different model for cross-model verification).
+`--api-timeout` sets the per-request timeout in seconds (default: 90). The same
+options work with `text all --invisible`. If the verifier rejects the first
+draft, its critique is sent to the rewriter for one targeted repair pass; a
+second rejection aborts before writing.
+
+With Ollama, `--rewrite-spans` sends each unlocked prose span as a single
+slot. The model can split or combine sentences within the span. The
+document fact check and exact protection of locked spans still apply.
+The Ollama adapter preserves leading bold Markdown step labels and their
+spacing when it rewrites the text that follows them.
+Use the flag with `text invisible` or `text all --invisible`. It is
+compatible with `--strict-residual` for the initial request. With both flags,
+the response must keep the sentence count in each source span. The CLI restores
+the source separators and applies strict sentence repair and review.
+Use `--rewrite-spans` alone for drafts that split or combine sentences.
+
 With the Ollama backend, `--strict-residual` enables an optional second
-request for sentences that remain verbatim after the first draft or a
-local restoration. The edits must pass sentence and whole-document fact checks.
-A failed second pass leaves the destination intact. Use this option without
+request for sentences that reuse any unlocked source sentence or fail an
+individual fact check.
+This includes an entirely unchanged draft and errors that the whole-document
+check misses, such as quantities exchanged between sentences. The retry can
+also include sentences containing names recognized only in document context.
+A copy prefixed with a model response label such as `Original:` still triggers
+the retry.
+The edits must pass sentence and whole-document fact checks.
+The CLI can restore supported data-priority and accuracy wording or a matched
+qualifier about availability, safety rules, or an announcement channel in the
+first draft and skip the retry. Matched mounting conditions, monitoring cues,
+direction recommendations, and record-handling claims can also be repaired on
+that path.
+The same repair path preserves explicit tactile checks and distinguishes
+accuracy from precision for matched instrument checks.
+It also preserves matched claims about color variegation, scientific accuracy,
+photographing a specimen under stated lighting conditions, and the stated
+method of adjusting a lens during fitting.
+Matched engineering and safety clauses can retain an explicit focus on
+the practice's significance and on historical accuracy.
+The strict mode can restore an omitted leading bold step label and retain a
+matched example qualifier about using a level.
+Adding only double quotation marks or introducing a terminal ellipsis
+triggers refinement.
+The same literal repairs apply to the second response before considering
+a local recast. A copied or still vetoed sentence can be recast locally
+when it matches a supported tracking assurance, required two-setting test,
+negative conditional, unquoted English contraction, unquoted incident
+description with an explicit frequency, unquoted comparison or lifting phrase with explicit timing,
+unquoted assurance that a battery is charged, or an unquoted description of
+a role in a relationship. Selected unquoted statements about crucial timing
+and a required action, or two benefits with different verbs, can also be recast.
+Other bounded forms cover preparation conditions, unobstructed terrain, and
+help offered to reduce costs. A supported statement about an imminent action
+and a required comparison can move the connective while retaining both clauses.
+An unresolved second pass leaves the destination intact. Use this option without
 `--allow-partial` with either `text invisible` or `text all --invisible`.
 
 ```bash
@@ -735,20 +815,20 @@ to have been handled already; `video all` runs its existing visible stage first.
 ## Apply the 3D Wan 2.1 video diffusion profiles and `--profile auto`
 
 On hosts with a hardware BF16-capable NVIDIA CUDA GPU (Ampere or newer; ROCm and
-pre-Ampere emulation are excluded) or explicit Apple Silicon `--device mps`, two
+pre-Ampere emulation are excluded) or Apple Silicon MPS, two
 3D causal video diffusion profiles preserve native resolution and frame rate on
 SDR 8-bit and 10-bit HDR clips across all 7 containers (`.mp4`, `.mov`, `.m4v`,
 `.mkv`, `.webm`, `.avi`, `.flv`), using 1080p-guided high-frequency texture
-restoration above `1920x1080` and streaming clips longer than 193 frames through
-overlapping 3D causal windows with 17-frame raised-cosine temporal crossfades
+restoration above `1920x1080` and streaming long clips through
+overlapping 3D causal windows (`193/17` on CUDA, `17/5` on MPS) with raised-cosine temporal crossfades
 directly to the encoder without buffering the full clip in host RAM.
 `--profile auto` automatically routes eligible ByteDance/Seedance clips
-(`>= 8 GiB` total GPU VRAM on BF16 CUDA, stepping down from 193-frame to
-81-frame chunks on 1080p or `< 16 GiB` CUDA and skipping the UMT5 text encoder
-whenever the static neutral prompt embedding is cached locally) to
-`wan21-seedance` on BF16 CUDA (`seedance` on CPU/MPS) and other eligible clips
-to `wan21-synthid` on BF16 CUDA (`synthid` fallback otherwise). A clip whose
-model nothing names keeps its pixels:
+(`>= 8 GiB` total GPU VRAM on BF16 CUDA or `>= 16 GiB` host RAM on Apple Silicon MPS,
+stepping down to 81-frame chunks on 1080p or `< 16 GiB` CUDA, 17-frame chunks on MPS,
+and skipping the UMT5 text encoder whenever the static neutral prompt embedding is cached locally) to
+`wan21-seedance` on BF16 CUDA or `>= 16 GiB` MPS (`seedance` on CPU or `< 16 GiB` MPS) and other eligible clips
+to `wan21-synthid` on BF16 CUDA or Apple Silicon MPS with `>= 16 GiB` RAM
+(`synthid` fallback otherwise). A clip whose model nothing names keeps its pixels:
 
 ```bash
 remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --profile auto
@@ -757,14 +837,17 @@ remove-ai-watermarks video all seedance.mp4 -o seedance_clean.mp4 --invisible --
 ```
 
 Both load pinned Apache-2.0 `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` (`0fad780a534b6463e45facd96134c9f345acfa5b`,
-attribution in `licenses/wan/NOTICE.txt`) with an FP32 tiled/sliced 3D
-`AutoencoderKLWan`, BF16 `WanVideoToVideoPipeline`, and `UniPCMultistepScheduler`
-(`flow_shift=3.0`, 20 steps, `guidance_scale=1.0`), using `strength=0.38` for
-`wan21-synthid` and `strength=0.12` for `wan21-seedance`.
-Both accept `--quality [delivery|master]`, `--seed`, and `--device [auto|cuda|mps]`
-(explicit `mps` runs the transformer in FP16 on Apple silicon; `auto` and
-`--profile auto` never select MPS), while rejecting 2D VAE SynthID tuning options. Neither performs per-file oracle
-verification.
+attribution in `licenses/wan/NOTICE.txt`) with tiled/sliced 3D
+`AutoencoderKLWan` (FP32 on CUDA; FP16 with `256/192` spatial tiling on MPS),
+`WanVideoToVideoPipeline` (BF16 on CUDA; FP16 with 1024-token query-chunked
+attention on MPS), `UniPCMultistepScheduler` (`flow_shift=3.0`, 20 steps,
+`guidance_scale=1.0`), and CIE Lab ultra-low-frequency color anchoring on all
+outputs, using `strength=0.20` for `wan21-synthid` and `strength=0.12` for
+`wan21-seedance`. Both accept `--quality [delivery|master]`, `--seed`, and
+`--device [auto|cuda|mps]` (on Apple Silicon MPS, `auto` selects `mps` when host
+memory is `>= 16 GiB` and uses `17`-frame chunks with `5`-frame raised-cosine
+overlap), while rejecting 2D VAE SynthID tuning options. Neither performs
+per-file oracle verification.
 
 The source tree also includes `scripts/video_synthid_blend.py` for the
 Veo quality study. It combines already regenerated Wan and 2D outputs with

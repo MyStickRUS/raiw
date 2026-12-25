@@ -12,7 +12,9 @@ from __future__ import annotations
 # pyright: reportPrivateUsage=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false, reportAttributeAccessIssue=false
 import logging
 import math
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -25,6 +27,7 @@ from remove_ai_watermarks._internal.two_stage_pipeline import (
     _prompt_cache_path,
     _store_prompt_payload,
 )
+from remove_ai_watermarks._internal.utils import empty_accelerator_cache
 from remove_ai_watermarks.optional_deps import module_available
 from remove_ai_watermarks.video_encoding import (
     HIGH_BIT_DEPTH_PIXEL_FORMATS,
@@ -53,17 +56,21 @@ WAN21_MODEL_REVISION = "0fad780a534b6463e45facd96134c9f345acfa5b"
 WAN21_FLOW_SHIFT = 3.0
 WAN21_INFERENCE_STEPS = 20
 WAN21_GUIDANCE_SCALE = 1.0
-WAN21_SYNTHID_STRENGTH = 0.38
+WAN21_SYNTHID_STRENGTH = 0.20
 WAN21_SEEDANCE_STRENGTH = 0.12
 WAN21_SPATIAL_MULTIPLE = 16
 WAN21_DEFAULT_CHUNK_FRAMES = 193
 WAN21_COMPACT_CHUNK_FRAMES = 81
-WAN21_MPS_CHUNK_FRAMES = 33
+WAN21_MPS_CHUNK_FRAMES = 17
 WAN21_DEFAULT_OVERLAP_FRAMES = 17
-WAN21_MPS_OVERLAP_FRAMES = 9
+WAN21_MPS_OVERLAP_FRAMES = 5
+WAN21_MPS_ATTN_CHUNK_SIZE = 1024
+WAN21_MPS_VAE_TILE_SIZE = 256
+WAN21_MPS_VAE_TILE_STRIDE = 192
 WAN21_NATIVE_MAX_PIXELS = 1920 * 1080
 WAN21_MIN_CUDA_VRAM_BYTES = 8 * 1024**3
 WAN21_HIGH_VRAM_BYTES = 16 * 1024**3
+WAN21_MIN_MPS_RAM_BYTES = 16 * 1024**3
 WAN21_DEFAULT_PROMPT = "High fidelity natural video, sharp details, accurate motion, clean cinematic lighting."
 WAN21_DEFAULT_NEGATIVE_PROMPT = (
     "blurry, low quality, compression artifacts, flicker, warped edges, text, logo, watermark"
@@ -115,11 +122,15 @@ def resolve_wan_device(requested: str) -> str:
         if not torch.backends.mps.is_available():
             raise RuntimeError("Wan 2.1 3D video diffusion requested MPS, but Apple Silicon MPS is unavailable")
         return "mps"
-    if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
-        raise RuntimeError("Wan 2.1 3D video diffusion requires an NVIDIA CUDA GPU (or explicit device='mps')")
-    if not torch.cuda.is_bf16_supported(including_emulation=False):
-        raise RuntimeError("Wan 2.1 3D video diffusion requires a BF16-capable NVIDIA CUDA GPU (Ampere or newer)")
-    return "cuda"
+    if getattr(torch.version, "hip", None):
+        raise RuntimeError("Wan 2.1 3D video diffusion requires an NVIDIA CUDA GPU or Apple Silicon MPS")
+    if torch.cuda.is_available():
+        if not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise RuntimeError("Wan 2.1 3D video diffusion requires a BF16-capable NVIDIA CUDA GPU (Ampere or newer)")
+        return "cuda"
+    if requested == "auto" and torch.backends.mps.is_available():
+        return "mps"
+    raise RuntimeError("Wan 2.1 3D video diffusion requires an NVIDIA CUDA GPU or Apple Silicon MPS")
 
 
 def _wan_prompt_cache_path() -> Path:
@@ -147,40 +158,141 @@ def _cuda_vram_below(limit_bytes: int) -> bool:
         return False
 
 
-def _effective_chunk_frames(
+def _system_ram_below(limit_bytes: int) -> bool:
+    """Return whether physical host RAM is below ``limit_bytes`` (used for MPS auto gating)."""
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        if page_size > 0 and phys_pages > 0:
+            return int(page_size) * int(phys_pages) < limit_bytes
+    except (AttributeError, OSError, ValueError):
+        return False
+    return False
+
+
+def _chunked_sdpa(
+    query: Any,
+    key: Any,
+    value: Any,
+    *,
+    attn_mask: Any = None,
+    chunk_size: int = WAN21_MPS_ATTN_CHUNK_SIZE,
+    _torch: Any = None,
+    _f: Any = None,
+) -> Any:
+    """Compute scaled dot-product attention in query chunks to bound MPS memory on long 3D sequences."""
+    if _torch is None or _f is None:
+        import torch as _torch
+        import torch.nn.functional as _f
+
+    q = query.transpose(1, 2)
+    k = key.transpose(1, 2)
+    v = value.transpose(1, 2)
+    seq_len = int(q.shape[2])
+    if seq_len <= chunk_size:
+        return _f.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False).transpose(
+            1, 2
+        )
+    out = _torch.empty_like(q)
+    for start in range(0, seq_len, chunk_size):
+        end = min(seq_len, start + chunk_size)
+        chunk_mask = attn_mask
+        if chunk_mask is not None and chunk_mask.ndim >= 2 and chunk_mask.shape[-2] == seq_len:
+            chunk_mask = chunk_mask[..., start:end, :]
+        out[:, :, start:end, :] = _f.scaled_dot_product_attention(
+            q[:, :, start:end, :],
+            k,
+            v,
+            attn_mask=chunk_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+    return out.transpose(1, 2)
+
+
+def _apply_wan_rope(x: Any, cos: Any, sin: Any) -> Any:
+    """Apply Wan 2.1 rotary position embeddings in place on a freshly projected Q/K tensor."""
+    x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)
+    even = x1 * cos - x2 * sin
+    odd = x1 * sin + x2 * cos
+    x[..., 0::2] = even
+    x[..., 1::2] = odd
+    return x
+
+
+class _ChunkedMpsWanAttnProcessor:
+    """Memory-bounded Wan 2.1 T2V attention processor for Apple Silicon MPS."""
+
+    def __init__(self, chunk_size: int = WAN21_MPS_ATTN_CHUNK_SIZE) -> None:
+        import torch
+        import torch.nn.functional as F
+        from diffusers.models.transformers.transformer_wan import _get_qkv_projections
+
+        self.chunk_size = chunk_size
+        self._torch = torch
+        self._f = F
+        self._get_qkv_projections = _get_qkv_projections
+
+    def __call__(
+        self,
+        attn: Any,
+        hidden_states: Any,
+        encoder_hidden_states: Any = None,
+        attention_mask: Any = None,
+        rotary_emb: tuple[Any, Any] | None = None,
+    ) -> Any:
+        if attn.add_k_proj is not None:
+            raise NotImplementedError("Chunked MPS attention supports Wan 2.1 T2V blocks without I2V add_k_proj")
+
+        query, key, value = self._get_qkv_projections(attn, hidden_states, encoder_hidden_states)
+        query = attn.norm_q(query).unflatten(2, (attn.heads, -1))
+        key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
+        value = value.unflatten(2, (attn.heads, -1))
+
+        if rotary_emb is not None:
+            freqs_cos, freqs_sin = rotary_emb
+            cos = freqs_cos[..., 0::2]
+            sin = freqs_sin[..., 1::2]
+            query = _apply_wan_rope(query, cos, sin)
+            key = _apply_wan_rope(key, cos, sin)
+
+        hidden_states = _chunked_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            chunk_size=self.chunk_size,
+            _torch=self._torch,
+            _f=self._f,
+        ).flatten(2, 3)
+        del query, key, value
+
+        hidden_states = attn.to_out[0](hidden_states)
+        return attn.to_out[1](hidden_states)
+
+
+def _effective_window_schedule(
     chunk_frames: int,
     overlap_frames: int,
     *,
     width: int,
     height: int,
     resolved_device: str,
-) -> int:
-    """Step down the default 193-frame window to 33 on MPS or 81 on 1080p / <16 GiB CUDA."""
+) -> tuple[int, int]:
+    """Resolve the coupled ``(chunk_frames, overlap_frames)`` schedule for CUDA or MPS."""
     if chunk_frames != WAN21_DEFAULT_CHUNK_FRAMES:
-        return chunk_frames
-    if resolved_device == "mps" and overlap_frames < WAN21_MPS_CHUNK_FRAMES:
-        return WAN21_MPS_CHUNK_FRAMES
-    if overlap_frames >= WAN21_COMPACT_CHUNK_FRAMES:
-        return chunk_frames
-    if width * height > 1280 * 720 or _cuda_vram_below(WAN21_HIGH_VRAM_BYTES):
-        return WAN21_COMPACT_CHUNK_FRAMES
-    return chunk_frames
-
-
-def _effective_overlap_frames(
-    overlap_frames: int,
-    *,
-    eff_chunk: int,
-    resolved_device: str,
-) -> int:
-    """Use a 9-frame overlap with the 33-frame MPS window to keep stride and attention fast."""
-    if (
-        resolved_device == "mps"
-        and eff_chunk == WAN21_MPS_CHUNK_FRAMES
-        and overlap_frames == WAN21_DEFAULT_OVERLAP_FRAMES
+        return chunk_frames, overlap_frames
+    if resolved_device == "mps":
+        if overlap_frames == WAN21_DEFAULT_OVERLAP_FRAMES:
+            return WAN21_MPS_CHUNK_FRAMES, WAN21_MPS_OVERLAP_FRAMES
+        if overlap_frames < WAN21_MPS_CHUNK_FRAMES:
+            return WAN21_MPS_CHUNK_FRAMES, overlap_frames
+        return chunk_frames, overlap_frames
+    if overlap_frames < WAN21_COMPACT_CHUNK_FRAMES and (
+        width * height > 1280 * 720 or _cuda_vram_below(WAN21_HIGH_VRAM_BYTES)
     ):
-        return WAN21_MPS_OVERLAP_FRAMES
-    return overlap_frames
+        return WAN21_COMPACT_CHUNK_FRAMES, overlap_frames
+    return chunk_frames, overlap_frames
 
 
 def load_video_wan_runtime(*, device: str = "auto", local_files_only: bool = False) -> VideoWanRuntime:
@@ -196,14 +308,24 @@ def load_video_wan_runtime(*, device: str = "auto", local_files_only: bool = Fal
     from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 
     dit_dtype = torch.float16 if resolved == "mps" else torch.bfloat16
+    vae_dtype = torch.float16 if resolved == "mps" else torch.float32
     vae = AutoencoderKLWan.from_pretrained(
         WAN21_MODEL_ID,
         subfolder="vae",
         revision=WAN21_MODEL_REVISION,
-        torch_dtype=torch.float32,
+        torch_dtype=vae_dtype,
         local_files_only=local_files_only,
     )
-    vae.enable_tiling()
+    if resolved == "mps":
+        # Always keep spatial tiling enabled on MPS to prevent multi-tens-of-GB 3D Conv allocations.
+        vae.enable_tiling(
+            tile_sample_min_height=WAN21_MPS_VAE_TILE_SIZE,
+            tile_sample_min_width=WAN21_MPS_VAE_TILE_SIZE,
+            tile_sample_stride_height=WAN21_MPS_VAE_TILE_STRIDE,
+            tile_sample_stride_width=WAN21_MPS_VAE_TILE_STRIDE,
+        )
+    else:
+        vae.enable_tiling()
     vae.enable_slicing()
 
     prompt_embeds = None
@@ -251,11 +373,10 @@ def load_video_wan_runtime(*, device: str = "auto", local_files_only: bool = Fal
             pipe.tokenizer = None
         gc.collect()
     pipe.to(resolved)
+    if resolved == "mps" and getattr(pipe, "transformer", None) is not None:
+        pipe.transformer.set_attn_processor(_ChunkedMpsWanAttnProcessor(WAN21_MPS_ATTN_CHUNK_SIZE))
     pipe.set_progress_bar_config(disable=True)
-    if resolved == "cuda" and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif resolved == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-        torch.mps.empty_cache()
+    empty_accelerator_cache(resolved, collect_gc=False)
     log.info("Loaded pinned Wan 2.1 %s@%s on %s", WAN21_MODEL_ID, WAN21_MODEL_REVISION, resolved)
     return VideoWanRuntime(
         model=WAN21_MODEL_ID,
@@ -283,8 +404,6 @@ def can_run_wan_on_source(
     """Return whether source, device, VRAM, and runtime satisfy Wan 2.1 eligibility."""
     if source.suffix.lower() not in WAN_SUPPORTED_EXTENSIONS or device not in {"auto", "cuda", "mps"}:
         return False
-    if for_auto and device == "mps":
-        return False
     if runtime is not None:
         if not isinstance(runtime, VideoWanRuntime):
             return False
@@ -296,6 +415,8 @@ def can_run_wan_on_source(
         try:
             resolved = resolve_wan_device(device)
             if for_auto and resolved == "cuda" and _cuda_vram_below(WAN21_MIN_CUDA_VRAM_BYTES):
+                return False
+            if for_auto and resolved == "mps" and _system_ram_below(WAN21_MIN_MPS_RAM_BYTES):
                 return False
         except Exception:
             return False
@@ -321,6 +442,188 @@ def _wan_guide_size(width: int, height: int) -> tuple[int, int] | None:
     return guide_w, guide_h
 
 
+@lru_cache(maxsize=16)
+def _gaussian_1d_kernels_torch(sigma_key: int, device_str: str) -> tuple[Any, Any, int]:
+    """Return cached separable 1D horizontal/vertical Gaussian kernels matching OpenCV ``ksize=(0,0)``."""
+    import torch
+
+    sigma = sigma_key / 100.0
+    radius = max(1, round(sigma * 3.0))
+    coords = torch.arange(-radius, radius + 1, device=device_str, dtype=torch.float32)
+    kernel_1d = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
+    kernel_1d = kernel_1d / kernel_1d.sum()
+    kh = kernel_1d.view(1, 1, 1, -1).expand(3, 1, 1, -1).contiguous()
+    kv = kernel_1d.view(1, 1, -1, 1).expand(3, 1, -1, 1).contiguous()
+    return kh, kv, radius
+
+
+def _gaussian_blur_torch(tensor: Any, sigma: float) -> Any:
+    """Apply separable Gaussian blur on ``(N, 3, H, W)`` float32 tensors with reflect-101 borders."""
+    import torch.nn.functional as F
+
+    sigma_key = max(1, round(sigma * 100.0))
+    kh, kv, radius = _gaussian_1d_kernels_torch(sigma_key, str(tensor.device))
+    height, width = int(tensor.shape[2]), int(tensor.shape[3])
+    mode_w = "reflect" if width > radius else "replicate"
+    mode_h = "reflect" if height > radius else "replicate"
+    blurred = F.conv2d(F.pad(tensor, (radius, radius, 0, 0), mode=mode_w), kh, groups=3)
+    return F.conv2d(F.pad(blurred, (0, 0, radius, radius), mode=mode_h), kv, groups=3)
+
+
+def _bgr_to_lab_torch(bgr: Any) -> Any:
+    """Convert ``(N, 3, H, W)`` float32 BGR in ``[0, 1]`` to CIE Lab matching OpenCV D65."""
+    import torch
+
+    clamped = bgr.clamp(0.0, 1.0)
+    lin = torch.where(clamped <= 0.04045, clamped / 12.92, torch.pow((clamped + 0.055) / 1.055, 2.4))
+    lb, lg, lr = lin[:, 0], lin[:, 1], lin[:, 2]
+    x = (0.412453 * lr + 0.357580 * lg + 0.180423 * lb) / 0.950456
+    y = 0.212671 * lr + 0.715160 * lg + 0.072169 * lb
+    z = (0.019334 * lr + 0.119193 * lg + 0.950227 * lb) / 1.088754
+    xyz = torch.stack((x, y, z), dim=1)
+    eps = 0.008856
+    f = torch.where(xyz > eps, torch.pow(xyz.clamp(min=eps), 1.0 / 3.0), 7.787 * xyz + 16.0 / 116.0)
+    lum = 116.0 * f[:, 1] - 16.0
+    a_ch = 500.0 * (f[:, 0] - f[:, 1])
+    b_ch = 200.0 * (f[:, 1] - f[:, 2])
+    return torch.stack((lum, a_ch, b_ch), dim=1)
+
+
+def _lab_to_bgr_torch(lab: Any) -> Any:
+    """Convert ``(N, 3, H, W)`` float32 CIE Lab back to BGR in ``[0, 1]`` matching OpenCV D65."""
+    import torch
+
+    lum, a_ch, b_ch = lab[:, 0], lab[:, 1], lab[:, 2]
+    fy = (lum + 16.0) / 116.0
+    fx = fy + a_ch / 500.0
+    fz = fy - b_ch / 200.0
+    f = torch.stack((fx, fy, fz), dim=1)
+    delta = 6.0 / 29.0
+    xyz = torch.where(f > delta, f * f * f, (f - 16.0 / 116.0) / 7.787)
+    x = xyz[:, 0] * 0.950456
+    y = xyz[:, 1]
+    z = xyz[:, 2] * 1.088754
+    lr = 3.240479 * x - 1.537150 * y - 0.498535 * z
+    lg = -0.969256 * x + 1.875991 * y + 0.041556 * z
+    lb = 0.055648 * x - 0.204043 * y + 1.057311 * z
+    lin = torch.stack((lb, lg, lr), dim=1).clamp(0.0, 1.0)
+    srgb = torch.where(lin <= 0.0031308, 12.92 * lin, 1.055 * torch.pow(lin.clamp(min=1e-12), 1.0 / 2.4) - 0.055)
+    return srgb.clamp(0.0, 1.0)
+
+
+def _ultra_low_freq_blur_small_torch(tensor: Any, sigma: float) -> Any:
+    """Compute the 1/4-scale ultra-low-frequency Gaussian blur matching ``video_temporal._ultra_low_freq_blur``."""
+    import torch.nn.functional as F
+
+    height, width = int(tensor.shape[2]), int(tensor.shape[3])
+    small_h, small_w = max(8, height // 4), max(8, width // 4)
+    small = F.interpolate(tensor, size=(small_h, small_w), mode="area")
+    return _gaussian_blur_torch(small, max(1.0, sigma / 4.0))
+
+
+def _numpy_bgr_batch_to_torch(frames: list[np.ndarray] | np.ndarray, *, device: str) -> Any:
+    """Upload a batch of uint8/uint16 BGR frames to ``(N, 3, H, W)`` float32 in ``[0, 1]``."""
+    import torch
+
+    stacked = np.stack(frames, axis=0) if isinstance(frames, list) else np.ascontiguousarray(frames)
+    high_depth = stacked.dtype == np.uint16
+    peak = 65535.0 if high_depth else 255.0
+    if high_depth:
+        stacked = stacked.astype(np.int32)
+    return torch.from_numpy(stacked).to(device=device, dtype=torch.float32).permute(0, 3, 1, 2) / peak
+
+
+def _torch_bgr_batch_to_numpy(tensor: Any, *, dtype: np.dtype[Any]) -> np.ndarray:
+    """Quantize ``(N, 3, H, W)`` float32 BGR in ``[0, 1]`` on device and download as uint8/uint16."""
+    import torch
+
+    if dtype == np.uint16:
+        quantized = tensor.mul(65535.0).round().clamp(0.0, 65535.0).to(torch.int32)
+        return quantized.permute(0, 2, 3, 1).cpu().numpy().astype(np.uint16)
+    quantized = tensor.mul(255.0).round().clamp(0.0, 255.0).to(torch.uint8)
+    return quantized.permute(0, 2, 3, 1).cpu().numpy()
+
+
+def _downscale_wan_window_torch(
+    bgr_window: list[np.ndarray],
+    *,
+    work_w: int,
+    work_h: int,
+    device: str,
+) -> list[np.ndarray]:
+    """Area-downscale >1080p input frames on the accelerator to avoid stalling the GPU on CPU resize."""
+    import torch
+    import torch.nn.functional as F
+
+    out_dtype = bgr_window[0].dtype
+    batch_size = 4
+    resized: list[np.ndarray] = []
+    with torch.inference_mode():
+        for start in range(0, len(bgr_window), batch_size):
+            batch_t = _numpy_bgr_batch_to_torch(bgr_window[start : start + batch_size], device=device)
+            small_t = F.interpolate(batch_t, size=(work_h, work_w), mode="area")
+            resized.extend(_torch_bgr_batch_to_numpy(small_t, dtype=out_dtype))
+            del batch_t, small_t
+    return resized
+
+
+def _postprocess_wan_window_torch(
+    bgr_window: list[np.ndarray],
+    cropped_bgr: np.ndarray,
+    *,
+    upscale_and_restore_texture: bool,
+    device: str,
+) -> np.ndarray:
+    """Run guide upscale, CIE Lab low-frequency color anchoring, and texture restore on CUDA/MPS."""
+    import torch
+    import torch.nn.functional as F
+
+    win_t = len(bgr_window)
+    orig_h, orig_w = bgr_window[0].shape[:2]
+    eff_sigma = max(32.0, max(orig_h, orig_w) / 32.0)
+    batch_size = 4 if (orig_h * orig_w) > WAN21_NATIVE_MAX_PIXELS else 8
+    out_bgr = np.empty((win_t, orig_h, orig_w, 3), dtype=cropped_bgr.dtype)
+
+    with torch.inference_mode():
+        for start in range(0, win_t, batch_size):
+            end = min(win_t, start + batch_size)
+            src_t = _numpy_bgr_batch_to_torch(bgr_window[start:end], device=device)
+            cand_t = _numpy_bgr_batch_to_torch(cropped_bgr[start:end], device=device)
+            if upscale_and_restore_texture:
+                cand_t = F.interpolate(
+                    cand_t,
+                    size=(orig_h, orig_w),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                ).clamp(0.0, 1.0)
+
+            delta_lab_small = _bgr_to_lab_torch(_ultra_low_freq_blur_small_torch(src_t, eff_sigma)) - _bgr_to_lab_torch(
+                _ultra_low_freq_blur_small_torch(cand_t, eff_sigma)
+            )
+            if float(delta_lab_small.abs().max().item()) >= 1e-4:
+                delta_lab = F.interpolate(delta_lab_small, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                cand_lab = _bgr_to_lab_torch(cand_t)
+                cand_lab.add_(delta_lab)
+                cand_lab[:, 0].clamp_(0.0, 100.0)
+                cand_lab[:, 1:].clamp_(-127.0, 127.0)
+                anchored_t = _lab_to_bgr_torch(cand_lab)
+                del delta_lab, cand_lab
+            else:
+                anchored_t = cand_t
+
+            if upscale_and_restore_texture:
+                final_t = (src_t + _gaussian_blur_torch(anchored_t - src_t, 1.0)).clamp(0.0, 1.0)
+            else:
+                final_t = anchored_t
+
+            out_bgr[start:end] = _torch_bgr_batch_to_numpy(final_t, dtype=cropped_bgr.dtype)
+            del src_t, cand_t, delta_lab_small, anchored_t, final_t
+
+    empty_accelerator_cache(device, collect_gc=False)
+    return out_bgr
+
+
 def _run_wan_window(
     bgr_window: list[np.ndarray],
     runtime: VideoWanRuntime,
@@ -336,11 +639,15 @@ def _run_wan_window(
 
     guide_size = _wan_guide_size(orig_w, orig_h)
     work_w, work_h = guide_size if guide_size is not None else (orig_w, orig_h)
-    work_window = (
-        [cv2.resize(f, (work_w, work_h), interpolation=cv2.INTER_AREA) for f in bgr_window]
-        if guide_size is not None
-        else bgr_window
-    )
+    use_accel_post = runtime.resolved_device in {"cuda", "mps"}
+    if guide_size is None:
+        work_window = bgr_window
+    elif use_accel_post:
+        work_window = _downscale_wan_window_torch(
+            bgr_window, work_w=work_w, work_h=work_h, device=runtime.resolved_device
+        )
+    else:
+        work_window = [cv2.resize(f, (work_w, work_h), interpolation=cv2.INTER_AREA) for f in bgr_window]
 
     win_t = len(work_window)
     pad_h = (WAN21_SPATIAL_MULTIPLE - (work_h % WAN21_SPATIAL_MULTIPLE)) % WAN21_SPATIAL_MULTIPLE
@@ -396,14 +703,26 @@ def _run_wan_window(
             raw_rgb = np.clip(np.rint(raw_rgb * 65535.0), 0, 65535).astype(np.uint16)
     elif raw_rgb.dtype != np.uint8:
         raw_rgb = np.clip(np.rint(raw_rgb * 255.0), 0, 255).astype(np.uint8)
-    cropped_rgb = raw_rgb[:, top : top + work_h, left : left + work_w]
-    out_bgr = cropped_rgb[..., ::-1].copy()
-    if guide_size is not None:
-        restored_frames: list[np.ndarray] = []
-        for src_frame, guide_frame in zip(bgr_window, out_bgr, strict=True):
-            up_guide = cv2.resize(guide_frame, (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)
-            restored_frames.append(_restore_texture(src_frame, anchor_low_freq_color(src_frame, up_guide)))
-        out_bgr = np.stack(restored_frames, axis=0)
+    del generated
+    empty_accelerator_cache(runtime.resolved_device, collect_gc=False)
+
+    cropped_bgr = raw_rgb[:, top : top + work_h, left : left + work_w, ::-1]
+    if use_accel_post:
+        out_bgr = _postprocess_wan_window_torch(
+            bgr_window,
+            cropped_bgr,
+            upscale_and_restore_texture=guide_size is not None,
+            device=runtime.resolved_device,
+        )
+    elif guide_size is not None:
+        out_bgr = np.empty((win_t, orig_h, orig_w, 3), dtype=cropped_bgr.dtype)
+        for i, (src_frame, guide_frame) in enumerate(zip(bgr_window, cropped_bgr, strict=True)):
+            up_guide = cv2.resize(np.ascontiguousarray(guide_frame), (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)
+            out_bgr[i] = _restore_texture(src_frame, anchor_low_freq_color(src_frame, up_guide))
+    else:
+        out_bgr = np.empty((win_t, orig_h, orig_w, 3), dtype=cropped_bgr.dtype)
+        for i, (src_frame, gen_frame) in enumerate(zip(bgr_window, cropped_bgr, strict=True)):
+            out_bgr[i] = anchor_low_freq_color(src_frame, gen_frame)
     if out_bgr.shape != (win_t, orig_h, orig_w, 3):
         raise RuntimeError(f"Wan 2.1 output geometry {out_bgr.shape} did not match {(win_t, orig_h, orig_w, 3)}")
     return out_bgr
@@ -443,10 +762,6 @@ def _stream_wan_windows(
         out_tail: np.ndarray | None = None
         window_index = 0
         while True:
-            if window_index > 0:
-                from remove_ai_watermarks._internal.utils import empty_accelerator_cache
-
-                empty_accelerator_cache(getattr(runtime, "resolved_device", None), collect_gc=False)
             need = chunk_frames if window_index == 0 else step
             in_buf = [*in_tail, peek, *islice(it, need - 1)]
             next_peek = next(it, None)
@@ -596,16 +911,11 @@ def regenerate_wan(
     )
     with atomic_video_output(output) as staged:
         active_runtime = runtime or load_video_wan_runtime(device=device)
-        eff_chunk = _effective_chunk_frames(
+        eff_chunk, eff_overlap = _effective_window_schedule(
             chunk_frames,
             overlap_frames,
             width=width,
             height=height,
-            resolved_device=active_runtime.resolved_device,
-        )
-        eff_overlap = _effective_overlap_frames(
-            overlap_frames,
-            eff_chunk=eff_chunk,
             resolved_device=active_runtime.resolved_device,
         )
         decoded_count = 0
@@ -649,8 +959,6 @@ def regenerate_wan(
         finally:
             if runtime is None:
                 del active_runtime
-                from remove_ai_watermarks._internal.utils import empty_accelerator_cache
-
                 empty_accelerator_cache(resolved_dev)
 
 

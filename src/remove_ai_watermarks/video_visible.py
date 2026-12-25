@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import subprocess
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -173,6 +175,9 @@ _HAILUO_RELATIVE_HEIGHTS = tuple(value / 1000 for value in range(28, 56, 3))
 _KLING_RELATIVE_HEIGHTS = tuple(value / 1000 for value in range(24, 49, 3))
 _VIDU_RELATIVE_HEIGHTS = tuple(value / 1000 for value in range(34, 61, 3))
 _HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
+
+
+VisibleMaskStyle = Literal["box", "veo", "jimeng_pill"]
 
 
 @dataclass(frozen=True)
@@ -881,9 +886,14 @@ def _match_template(
     template_key: str | None = None,
     feature_cache: dict[tuple[Any, ...], NDArray[Any]] | None = None,
     cache_tag: str = "norm",
+    coarse_floor: float | None = None,
+    max_peaks: int = 3,
 ) -> tuple[float, Region | None]:
-    """Match one synthetic silhouette inside a bounded frame region."""
-    _ = template_key
+    """Match one synthetic silhouette inside a bounded frame region.
+
+    When ``coarse_floor`` and ``template_key`` are provided on a large enough ROI,
+    runs a 2x spatial pyramid pre-search and refines top peaks at full resolution.
+    """
     x, y, width, height = region
     roi = gray[y : y + height, x : x + width]
     template_height, template_width = template.shape[:2]
@@ -897,6 +907,46 @@ def _match_template(
             feature_cache[cache_key] = feature
     if template_feature is None:
         template_feature = cv2.morphologyEx(template, cv2.MORPH_TOPHAT, _morph_kernel(kernel_size))
+
+    th2, tw2 = max(4, template_height // 2), max(4, template_width // 2)
+    half_h, half_w = max(1, roi.shape[0] // 2), max(1, roi.shape[1] // 2)
+    if (
+        coarse_floor is not None
+        and template_key is not None
+        and template_height >= 16
+        and template_width >= 16
+        and th2 < half_h
+        and tw2 < half_w
+        and (roi.shape[0] - template_height) * (roi.shape[1] - template_width) >= 2500
+    ):
+        half_key = ("roi_tophat_half", cache_tag, region, kernel_size)
+        feature_half = feature_cache.get(half_key) if feature_cache is not None else None
+        if feature_half is None:
+            feature_half = cv2.resize(feature, (half_w, half_h), interpolation=cv2.INTER_AREA)
+            if feature_cache is not None:
+                feature_cache[half_key] = feature_half
+        template_half = _resized_template_half_feature(template_key, template_width, template_height, kernel_size)
+        candidates = _refine_pyramid_peaks(
+            feature,
+            feature_half,
+            template_feature,
+            template_half,
+            max_peaks=max_peaks,
+            first_coarse_floor=coarse_floor,
+            later_coarse_floor=coarse_floor,
+            min_nms_radius=4,
+        )
+        best_conf = 0.0
+        best_reg: Region | None = None
+        for conf, loc in candidates:
+            if conf <= best_conf:
+                continue
+            patch = feature[loc[1] : loc[1] + template_height, loc[0] : loc[0] + template_width]
+            if patch.size == 0 or int(patch.max()) < 8:
+                continue
+            best_conf = conf
+            best_reg = (x + loc[0], y + loc[1], template_width, template_height)
+        return best_conf, best_reg
 
     scores = cv2.matchTemplate(feature, template_feature, cv2.TM_CCOEFF_NORMED)
     _, confidence, _, location = cv2.minMaxLoc(scores)
@@ -1033,13 +1083,18 @@ def detect_dreamina_frame(
     *,
     frame_index: int = 0,
     prepared: _PreparedFrame | None = None,
+    short: int | None = None,
 ) -> FrameLocalization:
-    """Locate Dreamina's top-left rounded-box italic AI badge."""
+    """Locate Dreamina's top-left rounded-box italic AI badge.
+
+    ``short`` overrides the dimension the search is sized by; a still image passes its
+    width and only its top-left corner, because the image badge scales with width.
+    """
     if image_bgr.size == 0:
         return FrameLocalization(frame_index, 0.0, None)
     frame_height, frame_width = image_bgr.shape[:2]
     gray = (prepared or _prepare_frame(image_bgr)).gray
-    short = min(frame_height, frame_width)
+    short = short or min(frame_height, frame_width)
     roi_w = min(frame_width, max(24, round(short * 0.12)))
     roi_h = min(frame_height, max(20, round(short * 0.10)))
     roi = gray[:roi_h, :roi_w]
@@ -1266,17 +1321,69 @@ def detect_jimeng_frame(
     )
 
 
+# Compact CapCut portrait exports use only the Ai suffix of the full wordmark.
+# Express the layout in short-side-720 coordinates so the footprint is stable
+# across frames even where the strongest response shifts a pixel against texture.
+_COMPACT_CAPCUT_TILE = 64
+_COMPACT_CAPCUT_REGION: Region = (16, 18, 31, 31)
+_COMPACT_CAPCUT_MIN_CORRELATION = 0.20
+
+
+def _high_pass_capcut_tile(tile: NDArray[Any]) -> NDArray[Any]:
+    return tile - cv2.GaussianBlur(tile, (0, 0), 2)
+
+
+@cache
+def _compact_capcut_templates() -> tuple[NDArray[Any], NDArray[Any]]:
+    suffix = _asset_template("capcut_alpha.png")[:, 250:]
+    glyph = cv2.resize(suffix, (25, 25), interpolation=cv2.INTER_AREA)
+    padded = np.pad(glyph, 3)
+    feature = _high_pass_capcut_tile(padded.astype(np.float32))
+    mask = cv2.dilate(
+        np.where(padded >= 24, 255, 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
+    return feature, mask
+
+
+def _detect_compact_capcut_pill(gray: NDArray[Any], frame_index: int) -> FrameLocalization | None:
+    height, width = gray.shape
+    if not 256 <= width < height:
+        return None
+    scale = width / 720
+    edge = round(_COMPACT_CAPCUT_TILE * scale)
+    tile = cv2.resize(
+        gray[:edge, :edge],
+        (_COMPACT_CAPCUT_TILE, _COMPACT_CAPCUT_TILE),
+        interpolation=cv2.INTER_AREA if scale > 1 else cv2.INTER_LINEAR,
+    ).astype(np.float32)
+    feature, _ = _compact_capcut_templates()
+    response = cv2.matchTemplate(_high_pass_capcut_tile(tile), feature, cv2.TM_CCOEFF_NORMED)
+    x, y, _, _ = _COMPACT_CAPCUT_REGION
+    score = float(response[y - 1 : y + 2, x - 1 : x + 2].max())
+    if score < _COMPACT_CAPCUT_MIN_CORRELATION:
+        return None
+    region = _restore_region(_COMPACT_CAPCUT_REGION, scale=1 / scale, frame_width=width, frame_height=height)
+    # Use the existing pill voting scale. A marginal compact match is weak
+    # evidence and needs both the anchored run and a stronger matching frame.
+    confidence = min(1.0, score - _COMPACT_CAPCUT_MIN_CORRELATION + _JIMENG_PILL_WEAK_CONFIDENCE)
+    return FrameLocalization(frame_index, confidence, region)
+
+
 def detect_jimeng_pill_frame(
     image_bgr: NDArray[Any],
     *,
     frame_index: int = 0,
     prepared: _PreparedFrame | None = None,
+    compact_capcut: bool = False,
 ) -> FrameLocalization:
     """Locate ByteDance Jimeng's top-left AI生成 rounded pill."""
     if image_bgr.size == 0:
         return FrameLocalization(frame_index, 0.0, None)
     frame_height, frame_width = image_bgr.shape[:2]
     prep = prepared or _prepare_frame(image_bgr)
+    if compact_capcut and (compact := _detect_compact_capcut_pill(prep.gray, frame_index)) is not None:
+        return compact
     gray, scale = prep.normalized_gray, prep.normalized_scale
     nh, nw = gray.shape[:2]
     roi = gray[: max(20, round(nh * 0.16)), : max(36, round(nw * 0.36))]
@@ -2142,6 +2249,8 @@ def detect_veo_frame(
             template_key="veo-diamond",
             feature_cache=feat_cache,
             cache_tag="raw",
+            coarse_floor=max(0.45, best_confidence - 0.18),
+            max_peaks=3,
         )
         if confidence >= 0.70 and confidence > best_confidence:
             best_confidence = confidence
@@ -2174,6 +2283,8 @@ def detect_veo_frame(
             template_key="veo-text",
             feature_cache=feat_cache,
             cache_tag="raw",
+            coarse_floor=max(0.22, best_confidence - 0.18),
+            max_peaks=3,
         )
         if confidence > best_confidence:
             best_confidence = confidence
@@ -2223,7 +2334,7 @@ class VisibleMarkPolicy:
     min_stable_frames: int
     cover_after_confirmation: bool
     padding_fraction: float
-    mask_style: Literal["box", "veo"]
+    mask_style: VisibleMaskStyle
     anchor_iou: float | None = None
     accepts_provenance: bool = True
     # Weak floor to use when provenance confirms the vendor. None = the mark has no
@@ -2363,7 +2474,7 @@ VISIBLE_MARK_POLICIES: dict[str, VisibleMarkPolicy] = {
         cover_after_confirmation=True,
         anchor_iou=0.80,
         padding_fraction=0.24,
-        mask_style="box",
+        mask_style="jimeng_pill",
     ),
     "qwen": VisibleMarkPolicy(
         weak_floor=_QWEN_WEAK_CONFIDENCE,
@@ -2656,6 +2767,100 @@ def _carry_supported_regions(accepted: list[Region | None], confirmed_positions:
 
 _COARSE_SCAN_STRIDE = 4
 _COARSE_MIN_CLIP_FRAMES = 24
+_IDENTIFY_DENSE_FRAME_LIMIT = 250
+_IDENTIFY_HIGH_RES_PIXELS = 1920 * 1080
+_IDENTIFY_HIGH_RES_DENSE_FRAME_LIMIT = 90
+_IDENTIFY_OPENING_END = 72
+_IDENTIFY_OPENING_STRIDE = 8
+_IDENTIFY_CLIP_PROBES = 28
+_IDENTIFY_MAX_VERIFY_CLUSTERS = 3
+_MAX_SCAN_WORKERS = 8
+
+
+def _identify_dense_frame_limit(width: int, height: int) -> int:
+    """Lower the dense identify ceiling above 1080p so short 4K clips avoid full-clip Pass 2."""
+    if width * height > _IDENTIFY_HIGH_RES_PIXELS:
+        return _IDENTIFY_HIGH_RES_DENSE_FRAME_LIMIT
+    return _IDENTIFY_DENSE_FRAME_LIMIT
+
+
+def _cgroup_cpu_limit() -> int | None:
+    """Read Linux cgroup v2/v1 CPU quota so containerized workers do not oversubscribe."""
+    v2 = Path("/sys/fs/cgroup/cpu.max")
+    with suppress(OSError, ValueError):
+        if v2.is_file():
+            quota_s, period_s = v2.read_text(encoding="utf-8").strip().split()[:2]
+            if quota_s != "max":
+                quota, period = int(quota_s), int(period_s)
+                if quota > 0 and period > 0:
+                    return max(1, math.ceil(quota / period))
+    v1_q = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    v1_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    with suppress(OSError, ValueError):
+        if v1_q.is_file() and v1_p.is_file():
+            quota = int(v1_q.read_text(encoding="utf-8").strip())
+            period = int(v1_p.read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                return max(1, math.ceil(quota / period))
+    return None
+
+
+def _scan_worker_count() -> int:
+    affinity_fn = getattr(os, "sched_getaffinity", None)
+    host_cpus = len(affinity_fn(0)) if callable(affinity_fn) else (os.cpu_count() or 1)
+    cgroup_cpus = _cgroup_cpu_limit()
+    available = min(host_cpus, cgroup_cpus) if cgroup_cpus is not None else host_cpus
+    return max(1, min(_MAX_SCAN_WORKERS, available))
+
+
+def _evaluate_frame_detectors(
+    frame_index: int,
+    frame: NDArray[Any],
+    detectors: dict[str, Any],
+) -> tuple[int, dict[str, FrameLocalization]]:
+    prepared = _prepare_frame(frame)
+    return frame_index, {
+        mark: detector(frame, frame_index=frame_index, prepared=prepared) for mark, detector in detectors.items()
+    }
+
+
+def _select_identify_verify_plan(
+    by_mark: dict[str, dict[int, FrameLocalization]],
+    total_frames: int,
+) -> dict[int, list[str]]:
+    """Build targeted local dense windows around probe hits for long-clip identification.
+
+    Every mark accepted downstream still runs through the exact dense ``stabilize_localizations``
+    policy on consecutive frames, so identification can never authorize a mark that removal
+    would reject while avoiding a full-clip Pass 2.
+    """
+    plan: dict[int, list[str]] = {}
+    min_sep = max(48, total_frames // 6)
+    for mark, mark_hits in by_mark.items():
+        policy = VISIBLE_MARK_POLICIES.get(mark)
+        floor = _coarse_promotion_floor(mark)
+        hits = [
+            (idx, loc.confidence)
+            for idx, loc in mark_hits.items()
+            if loc.region is not None and loc.confidence >= floor
+        ]
+        if not hits:
+            continue
+        hits.sort(key=lambda item: (-item[1], item[0]))
+        centers: list[int] = []
+        for idx, _conf in hits:
+            if all(abs(idx - chosen) >= min_sep for chosen in centers):
+                centers.append(idx)
+                if len(centers) >= _IDENTIFY_MAX_VERIFY_CLUSTERS:
+                    break
+        radius = max(20, (policy.min_stable_frames if policy is not None else 12) + 8)
+        for center in centers:
+            start = max(0, center - radius)
+            stop = min(total_frames, center + radius + 1)
+            for frame_idx in range(start, stop):
+                if frame_idx not in mark_hits:
+                    plan.setdefault(frame_idx, []).append(mark)
+    return plan
 
 
 def _coarse_promotion_floor(mark: str) -> float:
@@ -2700,6 +2905,7 @@ def _scan_video_detectors(
     *,
     collect_timestamps: bool = True,
     frame_stride: int = 1,
+    identify_only: bool = False,
 ) -> dict[str, VideoScan]:
     """Collect untrusted candidates per detector and frame, using coarse-to-fine multi-mark pruning."""
     if frame_stride < 1:
@@ -2710,6 +2916,10 @@ def _scan_video_detectors(
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = float(capture.get(cv2.CAP_PROP_FPS))
+    estimated_frames = 0
+    if identify_only:
+        with suppress(KeyError, TypeError, ValueError):
+            estimated_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     if width <= 0 or height <= 0 or fps <= 0:
         capture.release()
         raise RuntimeError(f"Video has invalid stream geometry or frame rate: {source}")
@@ -2719,74 +2929,129 @@ def _scan_video_detectors(
         cv2.setNumThreads(1)
     try:
         probed_timestamps = probe_video_timestamps(source) if collect_timestamps else ()
+        use_probe_identify = (
+            identify_only
+            and frame_stride == 1
+            and bool(detectors)
+            and estimated_frames > _identify_dense_frame_limit(width, height)
+        )
         use_coarse = (
-            frame_stride == 1 and bool(detectors) and not (0 < len(probed_timestamps) < _COARSE_MIN_CLIP_FRAMES)
+            not use_probe_identify
+            and frame_stride == 1
+            and bool(detectors)
+            and not (0 < len(probed_timestamps) < _COARSE_MIN_CLIP_FRAMES)
         )
         stride = frame_stride if frame_stride > 1 else (_COARSE_SCAN_STRIDE if use_coarse else 1)
+        tail_step = (
+            max(_COARSE_SCAN_STRIDE, (estimated_frames - _IDENTIFY_OPENING_END) // _IDENTIFY_CLIP_PROBES)
+            if use_probe_identify
+            else 1
+        )
         can_grab = callable(getattr(capture, "grab", None)) and (not collect_timestamps or bool(probed_timestamps))
         by_mark: dict[str, dict[int, FrameLocalization]] = {mark: {} for mark in detectors}
         fallback_timestamps: list[float] = []
+        workers = _scan_worker_count() if detectors else 1
+        max_in_flight = workers * 2
+
+        def _should_scan_pass1(idx: int) -> bool:
+            if not detectors:
+                return False
+            if use_probe_identify:
+                if idx < _IDENTIFY_OPENING_END:
+                    return idx % _IDENTIFY_OPENING_STRIDE == 0
+                return (idx - _IDENTIFY_OPENING_END) % tail_step == 0
+            return idx % stride == 0
+
         frame_index = 0
+        warmed = False
+        pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        pending: deque[Future[tuple[int, dict[str, FrameLocalization]]]] = deque()
+
+        def _record(done_idx: int, results: dict[str, FrameLocalization]) -> None:
+            for mark, loc in results.items():
+                by_mark[mark][done_idx] = loc
+
+        def _drain_pending(*, drain_all: bool = False) -> None:
+            while pending and (drain_all or len(pending) >= max_in_flight):
+                _record(*pending.popleft().result())
+
+        def _dispatch(idx: int, frame: NDArray[Any], frame_detectors: dict[str, Any]) -> None:
+            nonlocal warmed
+            if pool is None or not warmed:
+                # Warm shared lru_cache templates on the main thread before fan-out.
+                _record(*_evaluate_frame_detectors(idx, frame, frame_detectors))
+                warmed = True
+                return
+            pending.append(pool.submit(_evaluate_frame_detectors, idx, frame, frame_detectors))
+            _drain_pending()
+
         try:
-            while True:
-                skip_decode = (not detectors and frame_index > 0) or (stride > 1 and frame_index % stride != 0)
-                if skip_decode and can_grab:
-                    if not capture.grab():
-                        break
-                    frame_index += 1
-                    continue
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                if collect_timestamps and not probed_timestamps:
-                    fallback_timestamps.append(float(capture.get(cv2.CAP_PROP_POS_MSEC)) / 1000)
-                if frame.shape[:2] != (height, width):
-                    raise RuntimeError(f"Video changes frame dimensions at frame {frame_index}: {source}")
-                if detectors and frame_index % stride == 0:
-                    prepared = _prepare_frame(frame)
-                    for mark, detector in detectors.items():
-                        by_mark[mark][frame_index] = detector(frame, frame_index=frame_index, prepared=prepared)
-                frame_index += 1
-        finally:
-            capture.release()
-
-        total_frames = frame_index
-        if total_frames == 0:
-            raise RuntimeError(f"Video contains no decodable frames: {source}")
-
-        if use_coarse:
-            if total_frames < _COARSE_MIN_CLIP_FRAMES:
-                promoted = list(detectors) if total_frames > 1 else []
-            else:
-                promoted = [mark for mark in detectors if _should_promote_coarse_mark(mark, by_mark[mark])]
-        else:
-            promoted = []
-
-        need_fallback_ts = collect_timestamps and len(probed_timestamps) != total_frames and not fallback_timestamps
-        if promoted or need_fallback_ts:
-            cap2 = open_video_capture(source)
-            if not cap2.isOpened():
-                raise RuntimeError(f"OpenCV could not reopen video: {source}")
-            can_grab2 = callable(getattr(cap2, "grab", None)) and not need_fallback_ts
             try:
-                for idx in range(total_frames):
-                    if idx % stride == 0 and can_grab2:
-                        if not cap2.grab():
+                while True:
+                    scan_this = _should_scan_pass1(frame_index)
+                    skip_decode = (not detectors and frame_index > 0) or (bool(detectors) and not scan_this)
+                    if skip_decode and can_grab:
+                        if not capture.grab():
                             break
+                        frame_index += 1
                         continue
-                    ok2, frm2 = cap2.read()
-                    if not ok2:
+                    ok, frame = capture.read()
+                    if not ok:
                         break
-                    if need_fallback_ts:
-                        fallback_timestamps.append(float(cap2.get(cv2.CAP_PROP_POS_MSEC)) / 1000)
-                    if frm2.shape[:2] != (height, width):
-                        raise RuntimeError(f"Video changes frame dimensions at frame {idx}: {source}")
-                    if idx % stride != 0 and promoted:
-                        prep2 = _prepare_frame(frm2)
-                        for mark in promoted:
-                            by_mark[mark][idx] = detectors[mark](frm2, frame_index=idx, prepared=prep2)
+                    if collect_timestamps and not probed_timestamps:
+                        fallback_timestamps.append(float(capture.get(cv2.CAP_PROP_POS_MSEC)) / 1000)
+                    if frame.shape[:2] != (height, width):
+                        raise RuntimeError(f"Video changes frame dimensions at frame {frame_index}: {source}")
+                    if scan_this:
+                        _dispatch(frame_index, frame, detectors)
+                    frame_index += 1
+                _drain_pending(drain_all=True)
             finally:
-                cap2.release()
+                capture.release()
+
+            total_frames = frame_index
+            if total_frames == 0:
+                raise RuntimeError(f"Video contains no decodable frames: {source}")
+
+            verify_plan: dict[int, list[str]] = {}
+            promoted: list[str] = []
+            if (use_probe_identify or use_coarse) and total_frames < _COARSE_MIN_CLIP_FRAMES:
+                promoted = list(detectors) if total_frames > 1 else []
+            elif use_probe_identify:
+                verify_plan = _select_identify_verify_plan(by_mark, total_frames)
+            elif use_coarse:
+                promoted = [mark for mark in detectors if _should_promote_coarse_mark(mark, by_mark[mark])]
+
+            need_fallback_ts = collect_timestamps and len(probed_timestamps) != total_frames and not fallback_timestamps
+            if verify_plan or promoted or need_fallback_ts:
+                cap2 = open_video_capture(source)
+                if not cap2.isOpened():
+                    raise RuntimeError(f"OpenCV could not reopen video: {source}")
+                can_grab2 = callable(getattr(cap2, "grab", None)) and not need_fallback_ts
+                stop_after = max(verify_plan) if verify_plan and not need_fallback_ts else total_frames - 1
+                try:
+                    for idx in range(stop_after + 1):
+                        marks_for_frame = verify_plan.get(idx, ()) if verify_plan else promoted
+                        frame_detectors = {m: detectors[m] for m in marks_for_frame if idx not in by_mark[m]}
+                        if not frame_detectors and can_grab2:
+                            if not cap2.grab():
+                                break
+                            continue
+                        ok2, frm2 = cap2.read()
+                        if not ok2:
+                            break
+                        if need_fallback_ts:
+                            fallback_timestamps.append(float(cap2.get(cv2.CAP_PROP_POS_MSEC)) / 1000)
+                        if frm2.shape[:2] != (height, width):
+                            raise RuntimeError(f"Video changes frame dimensions at frame {idx}: {source}")
+                        if frame_detectors:
+                            _dispatch(idx, frm2, frame_detectors)
+                    _drain_pending(drain_all=True)
+                finally:
+                    cap2.release()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
         shared_timestamps: tuple[float, ...] = ()
         if collect_timestamps:
@@ -2839,18 +3104,23 @@ def scan_video_marks(
     *,
     collect_timestamps: bool = True,
     frame_stride: int = 1,
+    compact_capcut: bool = False,
+    identify_only: bool = False,
 ) -> dict[str, VideoScan]:
     """Decode once and collect candidates for every requested provider mark.
 
     Timestamp probing is optional because identification never encodes frames.
     Removal keeps it enabled so variable and non-zero-start timing is preserved.
+    When ``identify_only=True``, clips longer than ``_IDENTIFY_DENSE_FRAME_LIMIT``
+    frames (or ``_IDENTIFY_HIGH_RES_DENSE_FRAME_LIMIT`` above 1080p) use bounded
+    probing plus local dense verification windows instead of a full-clip Pass 2.
     """
     detectors = {
         "sora": detect_sora_frame,
         "veo": detect_veo_frame,
         "dreamina": detect_dreamina_frame,
         "jimeng": detect_jimeng_frame,
-        "jimeng_pill": detect_jimeng_pill_frame,
+        "jimeng_pill": partial(detect_jimeng_pill_frame, compact_capcut=compact_capcut),
         "seedance": detect_seedance_frame,
         "doubao": detect_doubao_frame,
         "dola": detect_dola_frame,
@@ -2880,6 +3150,7 @@ def scan_video_marks(
         {mark: detectors[mark] for mark in marks},
         collect_timestamps=collect_timestamps,
         frame_stride=frame_stride,
+        identify_only=identify_only,
     )
 
 
@@ -2888,12 +3159,16 @@ def _mask_for_region(
     region: Region,
     *,
     padding_fraction: float,
-    mask_style: Literal["box", "veo"],
+    mask_style: VisibleMaskStyle,
 ) -> NDArray[Any]:
     height, width = frame_bgr.shape[:2]
     x, y, region_width, region_height = region
-    if mask_style == "veo" and 0.80 <= region_width / region_height <= 1.25:
-        mask = np.zeros((height, width), dtype=np.uint8)
+    glyph_mask = None
+    # The compact CapCut glyph is much narrower than the legacy Jimeng pill.
+    if mask_style == "jimeng_pill" and region_width <= min(height, width) * 0.05:
+        _, compact_mask = _compact_capcut_templates()
+        glyph_mask = cv2.resize(compact_mask, (region_width, region_height), interpolation=cv2.INTER_NEAREST)
+    elif mask_style == "veo" and 0.80 <= region_width / region_height <= 1.25:
         diamond_base, _ = _veo_templates()
         diamond = cv2.resize(
             diamond_base,
@@ -2903,13 +3178,15 @@ def _mask_for_region(
         diamond = np.where(diamond >= 24, 255, 0).astype(np.uint8)
         dilation = max(2, round(region_height * 0.08))
         kernel_size = dilation * 2 + 1
-        diamond = cv2.dilate(
+        glyph_mask = cv2.dilate(
             diamond,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)),
         )
+    if glyph_mask is not None:
+        mask = np.zeros((height, width), dtype=np.uint8)
         x1 = min(width, x + region_width)
         y1 = min(height, y + region_height)
-        mask[y:y1, x:x1] = diamond[: y1 - y, : x1 - x]
+        mask[y:y1, x:x1] = glyph_mask[: y1 - y, : x1 - x]
         return mask
 
     # A glyph-shaped mask leaves a thin translucent rim outside the approximate
@@ -3004,9 +3281,9 @@ def _masks_for_regions(
     frame_regions: tuple[Region | None, ...],
     *,
     padding_fraction: float,
-    mask_style: Literal["box", "veo"],
+    mask_style: VisibleMaskStyle,
     slot_padding_fractions: Sequence[float] | None = None,
-    slot_mask_styles: Sequence[Literal["box", "veo"]] | None = None,
+    slot_mask_styles: Sequence[VisibleMaskStyle] | None = None,
     dilate_px: int | None = None,
 ) -> NDArray[Any] | None:
     present = [reg for reg in frame_regions if reg is not None]
@@ -3026,7 +3303,7 @@ def _masks_for_regions(
             if slot_padding_fractions is not None and slot_idx < len(slot_padding_fractions)
             else padding_fraction
         )
-        style: Literal["box", "veo"] = (
+        style: VisibleMaskStyle = (
             slot_mask_styles[slot_idx]
             if slot_mask_styles is not None and slot_idx < len(slot_mask_styles)
             else mask_style
@@ -3158,9 +3435,9 @@ def iter_clean_video_frames(
     *,
     backend: Backend,
     padding_fraction: float = 0.28,
-    mask_style: Literal["box", "veo"] = "box",
+    mask_style: VisibleMaskStyle = "box",
     slot_padding_fractions: Sequence[float] | None = None,
-    slot_mask_styles: Sequence[Literal["box", "veo"]] | None = None,
+    slot_mask_styles: Sequence[VisibleMaskStyle] | None = None,
     temporal_consistency: bool = True,
     dilate_px: int | None = None,
     allow_unmasked_donors: bool = True,
@@ -3484,9 +3761,9 @@ def _try_selective_gop_clean_encode(
     backend: Backend,
     strip_metadata: bool,
     padding_fraction: float,
-    mask_style: Literal["box", "veo"],
+    mask_style: VisibleMaskStyle,
     slot_padding_fractions: Sequence[float] | None,
-    slot_mask_styles: Sequence[Literal["box", "veo"]] | None,
+    slot_mask_styles: Sequence[VisibleMaskStyle] | None,
     temporal_consistency: bool,
     dilate_px: int | None,
     allow_unmasked_donors: bool,
@@ -3723,9 +4000,9 @@ def encode_clean_video(
     backend: Backend,
     strip_metadata: bool,
     padding_fraction: float = 0.28,
-    mask_style: Literal["box", "veo"] = "box",
+    mask_style: VisibleMaskStyle = "box",
     slot_padding_fractions: Sequence[float] | None = None,
-    slot_mask_styles: Sequence[Literal["box", "veo"]] | None = None,
+    slot_mask_styles: Sequence[VisibleMaskStyle] | None = None,
     temporal_consistency: bool = True,
     dilate_px: int | None = None,
     allow_unmasked_donors: bool = True,
@@ -3882,10 +4159,12 @@ def has_sora_provenance(markers: dict[str, str]) -> bool:
 
 def has_veo_provenance(markers: dict[str, str]) -> bool:
     """Whether container provenance names Google as the AI-video generator."""
+    from remove_ai_watermarks._internal.c2pa import generating_issuer
+
     identity = " ".join(
         (
             markers.get("claim_generator", ""),
-            markers.get("issuer", ""),
+            generating_issuer(markers),
         )
     ).lower()
     return "google" in identity and "trainedalgorithmicmedia" in markers.get("source_type", "").lower()
@@ -3893,11 +4172,13 @@ def has_veo_provenance(markers: dict[str, str]) -> bool:
 
 def has_bytedance_video_provenance(markers: dict[str, str]) -> bool:
     """Whether container provenance names ByteDance or BytePlus AI video."""
+    from remove_ai_watermarks._internal.c2pa import generating_issuer
+
     identity = " ".join(
         (
             markers.get("claim_generator", ""),
             markers.get("ai_tool", ""),
-            markers.get("issuer", ""),
+            generating_issuer(markers),
         )
     ).lower()
     source_type = markers.get("source_type", "").lower()
@@ -3954,11 +4235,11 @@ def _has_valid_c2pa_video_provenance(
     generator_claim_tokens: tuple[str, ...] = (),
 ) -> bool:
     """Shared valid-C2PA AI provenance check across issuer/claim_generator tokens."""
-    from remove_ai_watermarks._internal.c2pa import c2pa_credential_level
+    from remove_ai_watermarks._internal.c2pa import c2pa_credential_level, generating_issuer
 
     if c2pa_credential_level(markers) == "invalid":
         return False
-    issuer = markers.get("issuer", "").casefold()
+    issuer = generating_issuer(markers).casefold()
     generator = markers.get("claim_generator", "").casefold()
     identity = f"{issuer} {generator}"
     source_type = markers.get("source_type", "").casefold()
@@ -4090,9 +4371,9 @@ def contradicts_video_provenance(mark: str, markers: dict[str, str]) -> bool:
         if mark in {"dreamina", "jimeng", "jimeng_pill", "seedance", "dola", "tiktok_ai"}:
             return row.vendor != "ByteDance"
         return mark not in (row.image_mark, row.video_mark)
-    from remove_ai_watermarks._internal.c2pa import c2pa_credential_level
+    from remove_ai_watermarks._internal.c2pa import c2pa_credential_level, generating_issuer
 
-    issuer = markers.get("issuer", "").casefold()
+    issuer = generating_issuer(markers).casefold()
     claims_ai = "trainedalgorithmicmedia" in markers.get("source_type", "").casefold()
     return (
         bool(issuer)

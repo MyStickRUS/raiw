@@ -9,6 +9,7 @@ The visible pixel path reuses the image package's shared fill backends.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
     )
     from remove_ai_watermarks.audio import AudioProvenanceReport
     from remove_ai_watermarks.video_invisible import RegenerationMetrics, VideoVaeRuntime
-    from remove_ai_watermarks.video_visible import VideoScan
+    from remove_ai_watermarks.video_visible import VideoScan, VisibleMaskStyle
     from remove_ai_watermarks.video_wan import VideoWanRuntime
 
 # Re-exported from _internal.constants for callers importing VIDEO_EXTENSIONS or VIDEO_VISIBLE_MARKS from video.
@@ -486,22 +487,23 @@ def _scan_or_probe_video_marks(
     source_path: Path,
     active_marks: tuple[str, ...],
     *,
+    markers: dict[str, str],
     collect_timestamps: bool = True,
+    identify_only: bool = False,
 ) -> tuple[dict[str, VideoScan], VideoScan]:
-    """Scan ``active_marks`` or probe stream timeline with zero detectors when all marks are contradicted."""
+    """Scan active marks or probe the timeline when all marks are contradicted."""
     from remove_ai_watermarks.video_visible import probe_empty_video_scan, scan_video_marks
 
     if not active_marks:
         return {}, probe_empty_video_scan(source_path, collect_timestamps=collect_timestamps)
-    scans = (
-        scan_video_marks(source_path, active_marks)
-        if collect_timestamps
-        else scan_video_marks(
-            source_path,
-            active_marks,
-            collect_timestamps=False,
-        )
-    )
+    extra: dict[str, bool] = {}
+    if not collect_timestamps:
+        extra["collect_timestamps"] = False
+    if "jimeng_pill" in active_marks and _has_compact_capcut_provenance(markers):
+        extra["compact_capcut"] = True
+    if identify_only and "identify_only" in inspect.signature(scan_video_marks).parameters:
+        extra["identify_only"] = True
+    scans = scan_video_marks(source_path, active_marks, **extra)
     return scans, scans[active_marks[0]]
 
 
@@ -509,7 +511,7 @@ def _visible_removal_plan(
     selected_mark: str,
     selected_scan: VideoScan,
     markers: dict[str, str],
-) -> tuple[list[tuple[int, int, int, int] | None], float, Literal["box", "veo"]]:
+) -> tuple[list[tuple[int, int, int, int] | None], float, VisibleMaskStyle]:
     """Resolve one provider's stable frame regions and fill geometry.
 
     Everything provider-specific -- the confidence floors, the run length, the fill
@@ -544,7 +546,7 @@ def _select_stable_visible_marks(
         VideoScan,
         list[tuple[int, int, int, int] | None],
         float,
-        Literal["box", "veo"],
+        VisibleMaskStyle,
     ],
     ...,
 ]:
@@ -555,7 +557,7 @@ def _select_stable_visible_marks(
             VideoScan,
             list[tuple[int, int, int, int] | None],
             float,
-            Literal["box", "veo"],
+            VisibleMaskStyle,
             tuple[int, int, int, int],
         ]
     ] = []
@@ -603,7 +605,7 @@ def _select_stable_visible_mark(  # pyright: ignore[reportUnusedFunction]
         VideoScan,
         list[tuple[int, int, int, int] | None],
         float,
-        Literal["box", "veo"],
+        VisibleMaskStyle,
     ]
     | None
 ):
@@ -614,7 +616,7 @@ def _select_stable_visible_mark(  # pyright: ignore[reportUnusedFunction]
 
 def _merge_selected_visible_marks(
     selected_all: tuple[
-        tuple[str, VideoScan, list[tuple[int, int, int, int] | None], float, Literal["box", "veo"]],
+        tuple[str, VideoScan, list[tuple[int, int, int, int] | None], float, VisibleMaskStyle],
         ...,
     ],
     total_frames: int,
@@ -625,9 +627,9 @@ def _merge_selected_visible_marks(
     list[Any],
     int,
     float,
-    Literal["box", "veo"],
+    VisibleMaskStyle,
     tuple[float, ...] | None,
-    tuple[Literal["box", "veo"], ...] | None,
+    tuple[VisibleMaskStyle, ...] | None,
 ]:
     marks_tuple = tuple(item[0] for item in selected_all)
     primary_mark = marks_tuple[0]
@@ -648,7 +650,7 @@ def _merge_selected_visible_marks(
             None,
         )
     slot_pads = tuple(item[3] for item in selected_all)
-    slot_styles: tuple[Literal["box", "veo"], ...] = tuple(item[4] for item in selected_all)
+    slot_styles: tuple[VisibleMaskStyle, ...] = tuple(item[4] for item in selected_all)
     merged_regions: list[Any] = []
     detected_frames = 0
     for idx in range(total_frames):
@@ -814,6 +816,8 @@ def identify_video(
             source_path,
             active_marks,
             collect_timestamps=False,
+            markers=markers,
+            identify_only=True,
         )
         total_frames = len(base_scan.detections)
         selected_all = _select_stable_visible_marks(scans, markers, VIDEO_VISIBLE_MARKS)
@@ -863,12 +867,11 @@ def identify_video(
     meta_platform = _platform_from_video_metadata(markers) if claims_ai else None
     has_signal = claims_ai or selected_mark is not None or any_audio_detected or inv_status == "detected"
     invisible_hints = _video_invisible_watermark_hints(markers, claims_ai=claims_ai, platform=meta_platform)
-    caveats = ["No public local decoder can verify proprietary pixel watermarks such as video SynthID."]
+    caveats = [
+        "Proprietary frame watermarks, including Seedance, Meta Content Seal, and SynthID, remain unverified locally."
+    ]
     if check_invisible:
-        caveats.append(
-            "Frame watermark checks cover pinned public VideoSeal/PixelSeal/ChunkySeal decoders only; "
-            "proprietary keys such as Meta Content Seal v4 or SynthID remain unverified locally."
-        )
+        caveats.append("Frame watermark checks cover the selected public VideoSeal, PixelSeal, or ChunkySeal decoders.")
     if invisible_hints:
         caveats.append(
             "Invisible watermark hints come from metadata declarations or provider policy, not a pixel detection. "
@@ -899,13 +902,17 @@ def identify_video(
         audio_streams=audio_tuple,
         invisible_detected=(inv_status == "detected"),
     )
+    if selected_mark == "jimeng_pill" and _has_compact_capcut_provenance(markers):
+        platform = "CapCut AI"
+    elif selected_mark is not None:
+        platform = _VISIBLE_PLATFORM.get(selected_mark)
+    else:
+        platform = meta_platform
     return VideoProvenanceReport(
         source=source_path,
         is_ai_generated=True if has_signal else None,
         confidence="high" if has_signal else "unknown",
-        platform=(
-            _VISIBLE_PLATFORM.get(selected_mark) if selected_mark is not None else meta_platform if claims_ai else None
-        ),
+        platform=platform,
         visible_mark=selected_mark,
         visible_detected_frames=detected_frames,
         total_frames=total_frames,
@@ -1007,7 +1014,7 @@ def remove_video_visible(
         scans = _scans
         base_scan = _scans[active_marks[0]]
     else:
-        scans, base_scan = _scan_or_probe_video_marks(source_path, active_marks)
+        scans, base_scan = _scan_or_probe_video_marks(source_path, active_marks, markers=markers)
     total_frames = len(base_scan.detections)
     selected_all = _select_stable_visible_marks(scans, markers, candidate_marks, explicit_multi=explicit_multi)
     should_trim_bumper = trim_bumper is True or (trim_bumper == "auto" and (bool(markers) or bool(selected_all)))
@@ -1040,7 +1047,7 @@ def remove_video_visible(
         scan = base_scan
         merged_regions: list[Any] = [None] * total_frames
         padding_fraction = 0.12
-        mask_style: Literal["box", "veo"] = "box"
+        mask_style: VisibleMaskStyle = "box"
         detected_frames = 0
     else:
         (
@@ -1363,12 +1370,25 @@ def _pixel_evidence_markers(metadata_markers: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in metadata_markers.items() if key != "app_aigc"}
 
 
+def _has_compact_capcut_provenance(markers: dict[str, str]) -> bool:
+    """Require the CapCut claim generator and an intact ByteDance C2PA credential."""
+    from remove_ai_watermarks._internal.c2pa import c2pa_credential_level
+
+    return (
+        markers.get("claim_generator", "").casefold().startswith("capcut/")
+        and "bytedance" in markers.get("issuer", "").casefold()
+        and c2pa_credential_level(markers) == "verified"
+    )
+
+
 def _has_capcut_pixel_watermark_provenance(
     metadata_markers: dict[str, str],
     visible_mark: str | None = None,
 ) -> bool:
     """Identify the CapCut and Seedance exports eligible for pixel regeneration."""
-    if visible_mark == "seedance":
+    if visible_mark == "seedance" or (
+        visible_mark == "jimeng_pill" and _has_compact_capcut_provenance(metadata_markers)
+    ):
         return True
     metadata_markers = _pixel_evidence_markers(metadata_markers)
     if "capcut" in metadata_markers.get("app_aigc", "").casefold():
@@ -1469,7 +1489,7 @@ def video_vendor_is_known(source_vendor: str | None) -> bool:
 def _stable_visible_mark(source_path: Path, markers: dict[str, str]) -> str | None:
     """Return the primary stable visible mark, scanning every registered one."""
     scans, _base = _scan_or_probe_video_marks(
-        source_path, _non_contradicted_marks(VIDEO_VISIBLE_MARKS, markers), collect_timestamps=False
+        source_path, _non_contradicted_marks(VIDEO_VISIBLE_MARKS, markers), collect_timestamps=False, markers=markers
     )
     selected = _select_stable_visible_marks(scans, markers, VIDEO_VISIBLE_MARKS)
     return selected[0][0] if selected else None
@@ -1942,7 +1962,7 @@ def remove_video_all(
             candidate_marks, explicit_multi = _parse_mark_selector(mark)
             resolve_backend(backend)  # type: ignore[arg-type]
             active_marks = _non_contradicted_marks(candidate_marks, detected_metadata)
-            scans, base_scan = _scan_or_probe_video_marks(source_path, active_marks)
+            scans, base_scan = _scan_or_probe_video_marks(source_path, active_marks, markers=detected_metadata)
             total_frames = len(base_scan.detections)
             selected_all = _select_stable_visible_marks(
                 scans, detected_metadata, candidate_marks, explicit_multi=explicit_multi

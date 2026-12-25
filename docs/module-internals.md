@@ -363,8 +363,10 @@ raise without replacing output. Results name the applied profile.
 identity file, and sole checkpoint before import. It loads the upstream model
 modules in a private namespace, bypassing the obsolete `pkg_resources` package
 initializer. The read path retains upstream polyphase resampling, magnitude
-processing, clamping, and strict greater-than-one-half presence threshold. Raw
-nonfinite model values remain errors. `audio-perth` supplies the optional stack;
+processing, clamping, and strict greater-than-one-half presence threshold.
+Valid all-zero input yields a zero-confidence negative before inference.
+Nonfinite model values on nonzero input remain errors.
+`audio-perth` supplies the optional stack;
 no old setuptools dependency or global package shim is installed. The research
 facade and benchmark use this shared implementation, and the benchmark hashes
 the runtime module. Fixture embedding retains upstream resampling, including
@@ -789,8 +791,16 @@ pixel-processing commands. Its
 long side. The guide follows 60% of the source long side within 512 to 768
 pixels, with smaller sources keeping their own scale subject to VAE alignment.
 Guides above 512 use a deterministic shared latent noise field. The profile
-restores source high-frequency texture with
-a `float32` sigma-1 Gaussian split (`float64` retained when the caller supplies `float64` guides), and encodes directly to a single-pass H.264 High CRF18 output for `quality="delivery"` or a lossless CRF0 output for `quality="master"` (skipping `_measure` optical flow when `compute_metrics=False` and bounding `_measure` optical flow to `<= 512p` otherwise). The high-level `VideoSeedanceResult` extends the
+restores source high-frequency texture with a `float32` sigma-1 Gaussian
+split (`float64` when a caller supplies a `float64` guide) and encodes to
+H.264 High or 10-bit HEVC CRF18 for `quality="delivery"` or lossless CRF0
+for `quality="master"`. Software MP4 delivery at 1080×1920 with 10-bit BT.709
+SDR adds a second pass after the initial encode. This pass streams three
+reconstructed frames, uses a quarter-resolution source reference to estimate
+motion and confidence, and stabilizes and sharpens the reconstructed luma.
+Frame timing and the source audio packets are preserved across both passes.
+Output measurement skips optical flow when `compute_metrics=False` and bounds
+it to `<= 512p` otherwise. The high-level `VideoSeedanceResult` extends the
 ordinary video-pixel result with `profile` and `quality` fields.
 The automatic 2D Meta video route uses the same guide sizing. It downsamples the
 VAE input with Lanczos and uses an area-resized reference for temporal
@@ -814,25 +824,34 @@ The profile accepts SDR 8-bit and 10-bit HEVC/HDR video across all 7 containers
 and handles visible labels as a separate input-preparation concern.
 
 [`video_wan.py`](../src/remove_ai_watermarks/video_wan.py) packages the
-3D causal video diffusion profiles (`wan21-synthid` at `strength=0.38` and
+3D causal video diffusion profiles (`wan21-synthid` at `strength=0.20` and
 `wan21-seedance` at `strength=0.12`, with silent legacy `*-experimental` aliases, on
-BF16 NVIDIA CUDA and explicit Apple Silicon `mps`), exposed through
+BF16 NVIDIA CUDA and Apple Silicon `mps`), exposed through
 `remove_video_wan` (alias `remove_video_wan_experimental`) and the shared
 `profile` / `invisible_profile` selectors (`VideoWanResult`, alias `VideoWanExperimentalResult`, which
 carries explicit `strength` alongside the compatible `noise_std` mirror). It
 verifies hardware BF16 NVIDIA CUDA capability (`torch.version.hip` excluded,
-`torch.cuda.is_bf16_supported(including_emulation=False)`) or explicit `mps`
+`torch.cuda.is_bf16_supported(including_emulation=False)`) or Apple Silicon `mps`
 availability, uses 1080p-guided high-frequency texture restoration above
 `WAN21_NATIVE_MAX_PIXELS = 1920 * 1080` with no hard frame-area or duration cap,
+applies `anchor_low_freq_color` in CIE Lab on all native `<= 1080p` Wan 2.1 outputs
+to prevent global color/exposure drift (on CUDA and MPS, `_downscale_wan_window_torch`
+and `_postprocess_wan_window_torch` run area downscaling, bicubic guide upscaling,
+CIE Lab low-frequency color anchoring, and sigma-1 texture restoration on the
+accelerator in 4-8 frame micro-batches so 4K post-processing does not stall the GPU),
 loads pinned Apache-2.0
 `Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a534b6463e45facd96134c9f345acfa5b`
-(`licenses/wan/NOTICE.txt`) with an FP32 tiled/sliced `AutoencoderKLWan`, BF16/FP16
-`WanVideoToVideoPipeline`, and `UniPCMultistepScheduler(flow_shift=3.0, 20 steps,
+(`licenses/wan/NOTICE.txt`) with a tiled/sliced `AutoencoderKLWan` (FP32 on CUDA;
+FP16 with `WAN21_MPS_VAE_TILE_SIZE = 256` / `WAN21_MPS_VAE_TILE_STRIDE = 192`
+always enabled on MPS to prevent multi-tens-of-GB 3D Conv allocations), BF16/FP16
+`WanVideoToVideoPipeline` (attaching `_ChunkedMpsWanAttnProcessor(WAN21_MPS_ATTN_CHUNK_SIZE = 1024)`
+on MPS so attention stays bounded on 17-frame 720p sequences), and `UniPCMultistepScheduler(flow_shift=3.0, 20 steps,
 guidance_scale=1.0)`, pre-encodes `WAN21_DEFAULT_PROMPT` on CPU into cached
-`prompt_embeds` and releases the `9.4 GB` `UMT5-XXL` `text_encoder` / `tokenizer` *before* moving the DiT + VAE onto `cuda`/`mps` (`~3.4 GiB` accelerator footprint),
-and streams `_stream_wan_windows` (`chunk_frames=193` / `overlap_frames=17`
-raised-cosine temporal crossfades with symmetric 16-pixel reflection padding and
-`4k+1` tail-frame causal padding) directly into `_finalize_wan_output` (encoding `crf=18` `delivery` or `crf=0`
+`prompt_embeds` and releases the `9.4 GB` `UMT5-XXL` `text_encoder` / `tokenizer` *before* moving the DiT + VAE onto `cuda`/`mps` (`~3.2 GiB` live tensor footprint),
+and streams `_stream_wan_windows` (`chunk_frames=193` / `overlap_frames=17` on CUDA,
+stepping down to `WAN21_MPS_CHUNK_FRAMES = 17` / `WAN21_MPS_OVERLAP_FRAMES = 5` on MPS
+with `torch.mps.empty_cache()` after each window, and raised-cosine temporal crossfades
+with symmetric 16-pixel reflection padding and `4k+1` tail-frame causal padding) directly into `_finalize_wan_output` (encoding `crf=18` `delivery` or `crf=0`
 `master` in one pass without an intermediate lossless video file, and caching
 the static neutral prompt embedding on disk via `_wan_prompt_cache_path` so
 `UMT5-XXL` is not downloaded or loaded on warm cache hits)
@@ -840,8 +859,8 @@ without buffering the full decoded video in host RAM. `WAN_SUPPORTED_EXTENSIONS`
 and `_REGENERATED_VIDEO_EXTENSIONS` both cover all 7 video containers (`.mp4`,
 `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`). `video.py` also exposes
 `profile="auto"`, routing eligible ByteDance/Seedance clips
-(`WAN21_MIN_CUDA_VRAM_BYTES = 8 GiB`, stepping down to `WAN21_MPS_CHUNK_FRAMES = 33` / `WAN21_MPS_OVERLAP_FRAMES = 9` on `mps` or `WAN21_COMPACT_CHUNK_FRAMES = 81` on `1080p` or `< 16 GiB` CUDA, and passing float32 tensors directly for 10-bit/16-bit sources) to `wan21-seedance` on BF16 CUDA
-(`seedance` fallback on CPU/MPS, which streams SD-VAE guides in memory without an intermediate lossy `guide.mp4`, applies guide-resolution `iter_stabilized_regenerated_frames` plus ultra-low-frequency `anchor_low_freq_color` in CIE Lab before sigma-1 texture restoration) and other eligible clips to `wan21-synthid` on BF16 CUDA
+(`WAN21_MIN_CUDA_VRAM_BYTES = 8 GiB` on CUDA or `WAN21_MIN_MPS_RAM_BYTES = 16 GiB` on Apple Silicon MPS, stepping down to `WAN21_MPS_CHUNK_FRAMES = 17` / `WAN21_MPS_OVERLAP_FRAMES = 5` on `mps` or `WAN21_COMPACT_CHUNK_FRAMES = 81` on `1080p` or `< 16 GiB` CUDA, and passing float32 tensors directly for 10-bit/16-bit sources) to `wan21-seedance` on BF16 CUDA or `>= 16 GiB` MPS
+(`seedance` fallback on CPU or `< 16 GiB` MPS, which streams SD-VAE guides in memory without an intermediate lossy `guide.mp4`, applies guide-resolution `iter_stabilized_regenerated_frames` plus ultra-low-frequency `anchor_low_freq_color` in CIE Lab before sigma-1 texture restoration) and other eligible clips to `wan21-synthid` on BF16 CUDA or `>= 16 GiB` MPS
 (`synthid` fallback otherwise; `video_source_is_known` must first find a named model, with `temporal_stabilize=True` and `anchor_low_freq_color` enabled by default). Coverage in
 `tests/test_video_seedance.py` includes source-detail separation, quantization,
 VFR/nonzero-start/audio-tail preservation, and failure-before-publication.
@@ -932,7 +951,7 @@ top-left badge) and calibrated independently. A strong relocated Veo
 diamond may bypass the known layout anchors, but weak free-corner matches never
 enter the temporal arbiter.
 
-The default `auto` route filters out provenance-contradicted marks up front (`_non_contradicted_marks`, falling back to zero-detector `probe_empty_video_scan` when all marks are contradicted), scopes OpenCV to a single worker thread (`cv2.setNumThreads(1)`) inside `_scan_video_detectors`, runs a two-stage stride-4 coarse-to-fine temporal scan (`_should_promote_coarse_mark` promotes stationary marks only when spatially overlapping coarse candidates support a 12-frame run), shares per-frame grayscale, normalized grayscale, and `MORPH_TOPHAT` ROI maps (`prepared.feature_cache`) across all detectors, and uses 2x spatial pyramid peak refinement (`_refine_pyramid_peaks`, `_resized_template_half_feature`) in full-frame `detect_sora_frame` while keeping `_match_template` full-resolution so low-threshold corner ROIs still observe drifting texture peaks outside `±6 px`. Provider confidence scales
+The default `auto` route filters out provenance-contradicted marks up front (`_non_contradicted_marks`, falling back to zero-detector `probe_empty_video_scan` when all marks are contradicted), scopes OpenCV to a single worker thread (`cv2.setNumThreads(1)`) inside `_scan_video_detectors` while fanning decoded frames out across a bounded cgroup-aware `ThreadPoolExecutor` (`_scan_worker_count`), runs a two-stage stride-4 coarse-to-fine temporal scan (`_should_promote_coarse_mark` promotes stationary marks only when spatially overlapping coarse candidates support a 12-frame run; `identify_video` passes `identify_only=True`, which keeps the exact dense scan up to `_IDENTIFY_DENSE_FRAME_LIMIT = 250` frames (or `_IDENTIFY_HIGH_RES_DENSE_FRAME_LIMIT = 90` frames above 1080p via `_identify_dense_frame_limit`) and on longer clips probes the opening window plus evenly spaced clip frames before running targeted local dense verification windows through the exact same `stabilize_localizations` arbiter), shares per-frame grayscale, normalized grayscale, and `MORPH_TOPHAT` ROI maps (`prepared.feature_cache`) across all detectors, and uses 2x spatial pyramid peak refinement (`_refine_pyramid_peaks`, `_match_template(..., coarse_floor=...)`, `_resized_template_half_feature`) in full-frame `detect_sora_frame` and high-resolution `detect_veo_frame` corner/text sweeps while keeping default `_match_template` full-resolution so low-threshold corner ROIs still observe drifting texture peaks outside `±6 px`. Provider confidence scales
 are not comparable: selection applies each provider's temporal arbiter and
 takes the first stable result in specificity order (`VIDEO_VISIBLE_MARKS`:
 `sora`, `veo`, `dreamina`, `jimeng`, `jimeng_pill`, `seedance`, `doubao`, `dola`,
@@ -1026,6 +1045,16 @@ Wan emblem is not hollowed out on `2048x2048` provider originals after H.264
 corpus), and `_JIMENG_PILL_WEAK_CONFIDENCE` / `_JIMENG_PILL_STRONG_CONFIDENCE`
 (`0.275` / `0.295`, vs `0.2704` max negative) keep `jimeng_pill` co-detected
 alongside `jimeng` after `yuv420p` chroma subsampling.
+
+CapCut portrait exports can render a standalone translucent `Ai` sparkle in
+the same corner. `detect_jimeng_pill_frame` tries the compact suffix of the
+existing CapCut template when a verified ByteDance C2PA claim names CapCut.
+It matches a high-pass tile at the short-side-relative anchor and uses the
+existing recurring-frame policy before selecting the region. The small variant
+uses a dilated glyph mask, while the wider Jimeng pill keeps its rectangle.
+A verified CapCut claim with a recurring pill also selects the existing
+Seedance pixel profile when the invisible stage is enabled, including exports
+whose credential omits the AI source type.
 
 TC260 producer identities live in
 [`_internal/tc260_producers.py`](../src/remove_ai_watermarks/_internal/tc260_producers.py).
@@ -1303,6 +1332,27 @@ issuer org reads as unknown-signer C2PA with no platform; that is how Ideogram w
 surfaced (4 private-corpus files signed "Ideogram, Inc", 2026-08-08) before its
 vendor row was added on 2026-08-27.
 
+Services that re-sign other vendors' model output (Picsart, Magnific, Perfect
+Corp., Lumo, Runware, Leonardo.Ai, Prequel) are registered with `generator_names_platform=False`. Magnific, for
+example, signs edits made with Imagen, GPT Image or Seedream, and its manifest
+chain can still carry the Google or OpenAI signature. Their name in a claim
+generator therefore does not name the platform. They are listed last among the
+named platforms, so the issuer fallback keeps a model vendor in the chain,
+together with the SynthID evidence that vendor carries. The service is named only
+when no model vendor signed the file. ScaleUp's Nova app is registered the same
+way, because its claim generator "Nova" would also name Amazon Nova.
+
+The issuer fallback reads only the signers of manifests that declare the AI step
+themselves, through a trained-model digital source type, an AI disclosure, or an
+identity-AI signer. `_structured_manifest_fields` records them as `ai_issuer` when
+they are a strict subset of the chain's signers. Without it, a Magnific Seedream
+edit of an Adobe Lightroom Classic export read as Adobe Firefly, because Adobe
+precedes Magnific in the registry and its Lightroom manifest declares no AI.
+`get_ai_metadata` reports the field, and `generating_issuer` hands it to the
+container platform and to the video vendor checks: a Microsoft editor manifest
+over a Gemini clip neither confirms a Microsoft mark nor stops Google's manifest
+from vetoing a Sora mark.
+
 ### Metadata scanning and stripping
 
 [`metadata.py`](../src/remove_ai_watermarks/metadata.py) contains the shared
@@ -1342,7 +1392,10 @@ Key contracts:
   before structured JSON parsing and tag matching, and structured
   `generationParams.modelName` or `mflux_version`/`model` JSON is reduced to
   its recognized generator/model name before attribution so local paths,
-  prompts, and surrounding JSON never become a platform label.
+  prompts, and surrounding JSON never become a platform label. A top-level
+  JSON `Generator` string must match a known generator name exactly after
+  trimming whitespace and ignoring case. This also covers `ASCII{` records
+  without the usual NUL padding.
 - Native audio creation comments use `_internal/audio_creation.py`: exact
   `made with suno[ studio]; created=<ISO timestamp>[; id=<UUID>]` declarations
   become the unsigned `audio_generator` field. Non-Studio declarations require
@@ -1937,15 +1990,25 @@ derived results influence detection.
 the opt-in 10-provider source-pipeline and synthetic-image classifier
 (`classify_source`, `resolve_weights_path`, and CLI command `classify-source`).
 By default it downloads `config.json` (for Hub download telemetry) and
-`multi-provider-source-v10.npz`
+`multi-provider-source-v12.npz`
 (`allow_pickle=False`, verified by SHA-256 from `wiltodelta/raiw-source-classify`
 on Hugging Face Hub with automatic SHA-256-verified fallback to the matching
 `wiltodelta/raiw-source-classify` GitHub Release, or overridden via
 `RAIW_SOURCE_CLASSIFY_WEIGHTS`), while supporting pickle-free
-runtime loading across seven `.npz` bundle schemas:
+runtime loading across eight `.npz` bundle schemas:
 
+- `multi-provider-source-v11` (`512-d` + embedded `OwensLab/commfor-model-384`
+  `ViT-S/16 @ 384` dual-branch split-tail `68-d` selective weight-fp16 ONNX,
+  pinned default schema used by `multi-provider-source-v12.npz` and `v11`,
+  `_SourceModelV11`): extends `v10` with 4-teacher permissive logit distillation
+  (`CommFor-MIT`, `DINOv2-Reg4-Large`, `SigLIP2-SO400M`, `ConvNeXt-Large-CLIP`),
+  `2x2 + 3x3` multi-scale spatial anomaly pooling (`VIT_LAYOUT_V11`, `68-d`),
+  `180-d` global detection, `76-d` `syn_dual_head` (`_LocalEditHeadV9`) bidirectional Pass-1/Pass-2
+  gray-zone rescue/veto, `42-d` `_LocalEditHeadV9` spatial anomaly detection,
+  coordinate-routed `384x384` `1:1` Pass-2 tiles, and `236-d` open-set provider
+  attribution.
 - `multi-provider-source-v10` (`512-d` + embedded `OwensLab/commfor-model-384`
-  dual-branch split-tail `66-d` selective weight-fp16 ONNX, pinned default
+  dual-branch split-tail `66-d` selective weight-fp16 ONNX, legacy
   schema used by `multi-provider-source-v10.npz`, `_SourceModelV10`):
   preserves unadapted MIT `CommFor @ 384` `[cls, valid_patch_mean]` logits on
   Branch A while adding 4-layer `RINE` gating, 3-teacher logit distillation
@@ -2232,7 +2295,15 @@ Automatic removal has three distinct stages:
 
 `sensitivity="strict"` never relaxes a detector. `sensitivity="auto"` can relax
 one only when metadata or a sufficiently strong same-product sibling confirms
-that product. The removed blanket `assume_ai` mode is rejected explicitly.
+that product. The removed blanket `assume_ai` mode is rejected explicitly. The
+Gemini sparkle is the exception: Google metadata never relaxes it, because
+Imagen, API and NotebookLM exports carry that metadata without a sparkle and the
+relaxed arm filled plain pixels far more often than it found a mark.
+
+When two accepted marks overlap, the arbiter keeps one: the vendor that metadata
+confirms, then the stronger match. Two templates can accept the same label (Doubao
+matched the `AI生成` line of a WorkBuddy label), and filling both left the second
+mark unlocalizable on the half-erased label.
 
 The Jimeng pill has an additional decision gate because its visual detector is
 weaker than the other registered marks. Keep that policy in the registry, not
@@ -2341,7 +2412,7 @@ vetoes. File-backed visible removal (`visible`, `all`, `batch`) applies the same
 trusted non-Google AI vendor veto before removing a sparkle; bare array inputs
 have no container metadata and cannot apply it.
 
-When `trust_provenance=False` and fused confidence sits below `_SPARKLE_FP_CONF`
+When fused confidence sits below `_SPARKLE_FP_CONF`
 (`0.65`), `_apply_false_positive_gate` also checks corner placement against the
 frame's expected `WatermarkPosition` before consulting brightness or edge
 gradients: a candidate sitting further than `0.25 * min(width, height)` from the
@@ -2403,6 +2474,32 @@ be represented by the shared base:
 - [`higgsfield_engine.py`](../src/remove_ai_watermarks/higgsfield_engine.py)
 - [`capcut_engine.py`](../src/remove_ai_watermarks/capcut_engine.py)
 - [`jianying_engine.py`](../src/remove_ai_watermarks/jianying_engine.py)
+- [`meta_ai_engine.py`](../src/remove_ai_watermarks/meta_ai_engine.py)
+- [`vivo_ai_engine.py`](../src/remove_ai_watermarks/vivo_ai_engine.py)
+
+`TextMarkConfig.min_glyph_detail_ncc` is an optional second check, applied once
+the NCC gate accepts. It compares the winning match's 2D strokes with the glyph
+silhouette through `glyph_detail_ncc`, at either trust level. Ordinary text and
+stripes can match a wordmark's coarse envelope (word lengths, line height) and
+still fail it. Dola sets it to 0.47 and Samsung to 0.15. Samsung's stroke-gradient
+pass does not match the silhouette, so it is exempt.
+
+[`_frame_mark_engine.py`](../src/remove_ai_watermarks/_frame_mark_engine.py)
+adapts a video per-frame detector to the same interface for a still image: it
+gates the single-frame score with a stricter cut than the video weak floor and
+fills the detector's region. [`dreamina_engine.py`](../src/remove_ai_watermarks/dreamina_engine.py)
+and [`tiktok_ai_engine.py`](../src/remove_ai_watermarks/tiktok_ai_engine.py)
+use it; both are ByteDance products outside `_PILL_COMPANION_PRODUCTS`, so they
+join `_pill_suppressors()`.
+
+Variants of one mark may share a template asset but locate different boxes (the
+Samsung English label has a width-sized stroke-gradient pass and a short-side
+top-hat pass). `TextMarkDetection.template_name` carries the producing config's
+`name`, and `TextMarkVariantsMixin.variant_engine` matches on asset and name, so
+the mask is built in the box the match was measured in. An engine that runs an
+internal alternate pass under its own config (Doubao's gray-on-light and tinted
+passes) sets `TextMarkScan.producer` so the name survives into the detection;
+Doubao widens the aligned-alpha mask for those two passes.
 
 Qwen is the one image registry row that currently covers two layout families.
 The shared text engine handles `千问AI生成`; `QwenEngine` also scans a square
@@ -2508,10 +2605,30 @@ with large triangular wedges. The aligned sparse mask keeps both frame edges
 untouched and still clears the detector. `force` cannot align a missing detection,
 so it retains the shared geometry-box fallback.
 
+Real labels are often rendered a little heavier or wider than the bundled alpha,
+so a footprint placed exactly on the template leaves a few pixels of every stroke
+edge, and every fill backend keeps them as bright fragments of the label. On the
+2026-12-08 corpus replay that left pieces of `豆包AI生成` on about two thirds of
+107 Doubao carriers, and the top bar of Yuanbao's `元` above its rectangle.
+`grow_to_glyph_evidence` therefore extends a dilated footprint, aligned or
+rectangular, over pixels within `GLYPH_EVIDENCE_REACH_FRAC` of the glyph height
+whose tone is nearer the glyph median than the surrounding background median and
+which connect to the mask. A label under `GLYPH_EVIDENCE_MIN_CONTRAST` from its
+background is left alone, because nothing then separates a missed stroke from
+texture, and a footprint that already fits comes back unchanged. Doubao's stroke and
+glow probe aligns with `grow=False`: grown strokes moved its ring past the glow, so six
+glowing corpus carriers lost the wide glow footprint until the probe read the ring
+around the template's own footprint again.
+
+The center Genspark mark is masked by its aligned badge and glyph strokes rather
+than the rectangle around them: it spans a third of the frame over the subject,
+and the solid rectangle made every backend repaint a face as a smear.
+
 An aligned alpha footprint grows by at least `ALIGNED_ALPHA_HALO_FRAC` of the
 aligned glyph height (`aligned_halo_radius`) when `_aligned_alpha_mask` receives
-`dilate=None`, the default path of every engine; an explicit caller `dilate`
-stays exact. A fixed one- or two-pixel dilation left
+`dilate=None`, the default path of every engine; an explicit positive `dilate`
+fixes the halo and `dilate=0` returns the bare aligned glyphs. A fixed one- or
+two-pixel dilation left
 the anti-aliased edge of large renders outside the mask. On that 2048-pixel
 fixture (an 81-pixel glyph box) the 1-pixel Doubao footprint passed the detector
 check after LaMa (confidence 0.17), yet LaMa and MI-GAN redrew every glyph
@@ -2522,6 +2639,10 @@ detector's solid template cannot see such outlines, so
 `tests/test_doubao_engine.py` measures them directly. Doubao tests for its dark
 border stroke around the compact 1-pixel footprint, then grows that footprint to
 the halo radius by dilation, so the margin cannot hide the stroke it looks for.
+It also tests the mirror case, a light glow on a dark corner, and grows that
+footprint by 0.15 of the glyph height, which leaves no glow pixel unmasked. Left
+outside the mask, the glow made LaMa, MI-GAN and cv2 paint a bright ghost of the
+label.
 Across the visible fixture gallery the halo changed only the Doubao, Kling, Samsung, and generic-label footprints; the
 Samsung example lost a faint ghost of its caption, and no output got worse.
 
@@ -2797,7 +2918,7 @@ controls (0/1,558 false fires at every shipped gate):
   (0.619 2D detail; post-cv2 0.144) vs 0.299 on tracked fixtures and 0.403 raw /
   0.053 2D detail on the top letterbox control. Because international CapCut
   exports do not carry the Chinese top-left `AI生成` pill, `capcut` joins
-  `{"capcut", "dola", "doubao"}` in `_pill_suppressors()`.
+  `{"capcut", "dola", "doubao", "dreamina", "tiktok_ai"}` in `_pill_suppressors()`.
 - `jianying_engine.py` (`br`, `contrast`, `scale_basis="short"`, gate `0.46`):
   ByteDance's China CapCut (`剪映AI`, `0.107 * short` across portrait and
   landscape). Confirmed carriers score 0.581-0.583 NCC (0.510 2D detail;
@@ -2882,6 +3003,14 @@ or OpenCV instead of relying on `auto`.
 MI-GAN and LaMa crop around the mask before model inference and paste back only
 masked pixels; `erase_cv2` likewise crops to `_padded_crop_box` (`pad_min=max(16, radius * 3)`) whenever the padded box covers less than 75% of the frame so corner-logo Telea inpainting on 1080p/4K frames runs in sub-millisecond ROI time. Their model sessions are loaded lazily. MI-GAN uses the inverse
 mask polarity expected by its ONNX model.
+
+LaMa resizes its crop to a fixed square, so `_squared_box` first grows the crop's
+short side toward a square, shifting it inward at an image edge. Before that, the
+wide strip around a one-line text mark was squashed on one axis; on synthetic
+stamps of nine text marks the square crop raised the masked-region PSNR by 1-6 dB.
+MI-GAN sees the pixels under the hole and copies them, so a bright label came back
+as a white streak. `_prepare_migan_crop` therefore pre-fills the hole with Telea
+inpainting before inference; on synthetic stamps of every mark that was neutral.
 
 Depth is the source's, and only the filled pixels can lose it. `cv2.inpaint`
 accepts 16-bit as a single channel only (its colour path is 8-bit) and the shipped
@@ -3159,6 +3288,11 @@ implements both fixed CUDA-only Qwen two-stage profiles (`QwenZImagePipeline` fo
 1. Qwen Image (`Qwen/Qwen-Image-2512` + fused 4-step Lightning LoRA + `InstantX/Qwen-Image-ControlNet-Union` in `qwen-zimage`; unfused `Qwen/Qwen-Image-2.1` + `madebyollin/texture-fix-vae-for-qwen-image-2.1` + `alibaba-pai/Qwen-Image-2.1-Fun-Controlnet-Union` in `qwen21-zimage`) with Canny conditioning regenerates the frame in 4 steps under `FlowMatchScheduler("Qwen-Image-Lightning")`.
 2. YuNet locates faces, SAM builds masks, and Z-Image regenerates the selected
    face regions.
+
+When the Qwen-Image-2512 prompt cache is empty, the text encoder's DiffSynth
+VRAM map resolves the installed Transformers names for Qwen RMS normalization
+and vision rotary embeddings before loading the weights. Older Transformers
+names remain in use when that version still exports them.
 
 The profile rejects a custom model identifier. Its global and face model stack
 is fixed by the implementation. When tiling is enabled, only the global stage
@@ -4219,7 +4353,9 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   between Thai word characters or inside recognized inline and fenced code,
   contextual `U+00AD` soft hyphens between letter clusters (including the
   `U+00AD U+2011` pairing from [UAX #14](https://www.unicode.org/reports/tr14/#SoftHyphen)),
-  and paired `U+2060` around `U+00D7` or `U+00F7` between decimal digits.
+  paired `U+2060` around `U+00D7` or `U+00F7` between decimal digits, and a
+  single `U+2060` right after `-` or `U+2010` between letters or digits, the
+  typesetting that keeps a hyphenated word on one line (`menopause-\u2060trained`).
   These exceptions do not extend to neighboring zero-width controls. A
   recognized StegCloak or binary payload takes precedence across the input.
   The known Windows AI sequence is removed in an earlier pass.
@@ -4233,16 +4369,28 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   every resulting span back to its original string offsets, preserving locked code.
 - **Span-protected prose regeneration (`remove_text_invisible`)**:
   `split_protected_text_spans` locks fenced code blocks, inline code, display and
-  inline LaTeX math, URLs, file paths, HTML blocks/tags, and Markdown structure,
+  inline LaTeX math, URLs, file paths, HTML blocks/tags, hashtag-only lines, and Markdown structure,
   substituting `[[RAIW_SPAN_k]]` placeholders during paragraph rewriting.
+  Native `raiw-text-rewriter-*` backends sample at `temperature=1.0, top_p=0.95`,
+  group consecutive prose paragraphs up to `_LOCAL_REWRITE_MAX_CHUNK_CHARS` to preserve
+  cross-paragraph context and closing questions, verify concrete facts via `_verify_native_raiw_facts`
+  (exact digits, months/dates, URLs, ALL-CAPS terms, script, length), and retry passages of at least
+  40 words whose candidate trigram Jaccard overlap stays at or above `0.42`
+  (bumping temperature by `+0.04` per retry up to `1.08` and falling back to the lowest-overlap valid candidate).
+  A leading UTF-8 BOM is kept outside the prose and first-line Markdown syntax.
   Single-dollar math requires non-whitespace at both inner edges and a closing
   dollar not followed by a digit, so separate currency amounts do not lock the
   intervening prose. The pipeline continues by
   checking numerals, selected seasons, explicit English frequencies and NegEx polarity preservation via
   `verify_text_rewrite_facts`, and verifying byte-identical survival of every
-  locked span afterwards. Transformers model loading switches the causal LM to inference
+  locked span afterwards. Transformers model loading switches the LM to inference
   via `model.train(False)` (never `.eval()`, which triggers the Codex plugin
-  catalog scanner rule).
+  catalog scanner rule), falling back from `AutoModelForCausalLM` to
+  `AutoModelForImageTextToText` for unified Gemma-4 checkpoints
+  (`wiltodelta/raiw-text-rewriter-12b`). Gemma-4 tokenizers (`<|turn>` template or
+  `raiw-text-rewriter-12b`) fold the system instruction into the user turn via
+  `_uses_user_folded_system_prompt`, and `model.generate` forwards `tokenizer=tokenizer`
+  whenever `generation_config.stop_strings` is populated.
   A configured tokenizer chat template is rendered once and encoded with
   `add_special_tokens=False`, because the rendered text already carries native
   control tokens. Tokenizers without a configured template use the plain passage
@@ -4254,6 +4402,73 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   matching assertion. Matching recognizes regular singular present forms,
   bounded condition examples, and a definite noun with a single matching
   antecedent in the preceding sentence. Ambiguous matches are left unresolved.
+  The fact guard also distinguishes a possible recurring event from an
+  unqualified occurrence when the event and explicit calendar interval match.
+  For aligned sentences, `have to`, `has to`, and `had to` count as
+  obligation cues. A requirement in a different sentence cannot stand in for
+  a removed obligation in the matched sentence.
+  A newly introduced `or` cannot split a repeated two-word expression into
+  alternatives, such as turning `repair cafe` into `repair or cafe`.
+  Matching English group rosters distinguish an inclusion statement from an
+  exhaustive list when both versions name the same group and people, including
+  rosters introduced by a shared affiliation and selected maritime crew lists
+  containing named officer roles and deckhands. A directly adjacent
+  `this group` reference to a harbor crew also preserves this distinction
+  when the list uses an explicit inclusion or complete-membership phrase.
+  Matched reactions distinguish feeling dismay, disappointment, surprise,
+  or relief from explicitly expressing it.
+  Aligned same-day timing phrases preserve the distinction between an
+  unspecified earlier time and an explicit morning, afternoon, or evening.
+
+  `_has_masking_artifacts` rejects malformed output that the fact checks cannot
+  see, because every value is still present. Each check compares with the source,
+  so text that already had the same form passes:
+  - `_repair_placeholder_brackets` runs first. When a candidate's placeholders or
+    brackets differ from the source, it rewrites every bracket run around a
+    placeholder to `[[RAIW_SPAN_n]]`, so `$[[[RAIW_SPAN_1]]` and a bare
+    `RAIW_SPAN_1` are retried as valid text instead of rejected. A source with a
+    legitimate bracket beside a placeholder still fails the bracket check after
+    the repair. `_rewrite_paragraph_cluster` applies the same repair.
+  - `_keeps_square_brackets` runs before unmasking. It rejects added square
+    brackets, a balanced source that becomes unbalanced, and a placeholder that
+    moves into or out of brackets. This stops `[[[RAIW_SPAN_1]]` from becoming
+    `[$4.8`, and keeps `[1]` from becoming `1`.
+  - `_keeps_bracket_balance` covers unpaired parentheses and CJK brackets when
+    the source pairs that kind. ASCII and fullwidth forms may mix.
+  - Placeholder fragments such as a bare `RAIW_SPAN_2`, adjacent currency signs, doubled
+    percent signs, and a space before a comma or full stop are counted against
+    the source. The space check ignores `;`, `:`, `!` and `?`, which French
+    typography separates with a space.
+  - `_loses_opening_capital` rejects a lowercase start when the source opens with
+    a capital. It abstains for caseless scripts, placeholders and names such as
+    `iPhone`. `_capitalize_opening_fact` runs first: a masked lowercase fact that
+    the model moved to the start becomes `Twelve people attended`. A fact
+    followed by `to` (`five steps to build a system`) stays lowercase and is
+    rejected, because it is usually a fragment.
+  `_mask_local_rewrite_facts` masks a currency sign together with the amount
+  beside it (`$4.8`, `30 €`, `R$40`), so placeholder equality rejects a changed
+  or dropped sign. A citation such as `[1]` is masked with its brackets; a link
+  label `[12](url)` is not. Numerals are read whole beside CJK letters
+  (`₩15,000이며`, `3,000人`), so they are masked and fact-checked.
+  `_preserves_amount_currency` covers every mode, native RAIW backends included,
+  which skip fact masking: a sign attached to an amount in either text must be
+  attached to or named near (`dollars`, `евро`, `円`) the same amount in the other.
+  `_reverses_percent_change` rejects a percentage whose single direction word
+  (English or Russian, such as `rose` or `упали`) flips to the opposite one.
+  In German text (`_capitalizes_every_noun`, a confident language-classifier
+  verdict), capitalized words are masked as names only in runs of two or more
+  or when written in capitals, because every noun is capitalized.
+  The native fact check reads thousands groupings (`3,400`, `3.400`, `3 400`),
+  a decimal comma, a unit glued to a number (`4GB`) and a number before a full
+  stop as one value. `_unscale_numbers` pairs `25 тысяч` with `25 000` when the
+  text names the scale, and written numbers in English, Russian, Spanish,
+  Portuguese, French, German and Italian allow the same count of extra digits.
+  Quote pairing is not checked: German closes with the mark English opens with,
+  and inch marks and multi-paragraph quotes are legitimately unpaired. The guard
+  does not detect an invented comparison that adds no number.
+  `_rewrite_paragraph_cluster` applies only `_keeps_square_brackets`, through
+  `_keeps_placeholder_layout`, because a caller-supplied rewriter does not pass
+  through the guard. A failure there falls back to rewriting each prose span.
 
   The optional `rewriter_backend="mlx"` uses cached local MLX loading on Apple
   silicon without requiring Torch for generation. Availability checks the concrete
@@ -4267,12 +4482,15 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   does not supply a semantic-equivalence judge. Selected English necessity forms
   (`need`, `needs`, `needed`, `needing`, `require`, `requires`, `required`,
   `necessary`, `necessity for`) share the requirement category; material needs are not discarded
-  merely because they lack an infinitive. Scope and actor binding remain heuristic.
+  merely because they lack an infinitive. Passive `obligated to` and `obliged to`
+  also express a requirement before selected explicit actions such as checking,
+  verifying, or signing. Scope and actor binding remain heuristic.
   Selected explicit seasons also survive the shared fact check. Bare `spring`
   and `fall` are ambiguous and serve only as aliases for explicit counterparts;
   they do not independently assert seasonal timing. A spring-to-autumn range
   contributes both seasons. This catches observed season loss/range expansion
   without treating a fall-related injury or a natural spring as a calendar fact.
+  Explicit English off-season timing is preserved across common spellings.
   It does not bind a season to an actor/event or establish temporal equivalence.
 
   `_extract_normalized_numerals` preserves its legacy set default and exposes a
@@ -4327,12 +4545,32 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   about users narrowing their searches as a capability. It can equate
   `allowing` and `enabling` in those matched frames. Unmatched actors, actions,
   and separate permission clauses still go through the constraint check.
+  Explicit requirement cues include both finite and participial forms of
+  `require`, such as “a reading that requires attention” and “a reading
+  requiring attention.” The phrase `without requiring` leaves the absence
+  of a prerequisite to the ordinary negation check.
 
   For bare numeral comparison, the shared fact guard treats the ordered opening
   pair “In one scenario,” and “In the second scenario,” as equivalent to
   “In a particular situation,” and “In another scenario,”. It still compares
   the numerical claims inside the examples and the count in a lone scenario.
   Local fact masking keeps its original numeral treatment.
+
+  In matched return-seal clauses, the shared fact guard keeps “a different
+  crate for the order” distinct from “a crate corresponding to a different
+  order.” It compares explicit, unambiguous clause forms on both sides.
+  In strict residual mode, a matched clerk's verification sentence can move
+  the encounter clause inside the sentence while keeping its seal-to-crate
+  relation and the clerk's verification task intact.
+
+  A matched explicit `before` clause keeps lifting distinct from removal
+  when both clauses name the same object and state a relative origin.
+  Strict residual repair can restore the source verb when the remainder
+  of the clause is unchanged.
+  Matching explicit oversize conditions distinguish equipment damage
+  from destruction for the same named item.
+  Explicit conditions for the same compatible part distinguish misplacement
+  from unspecified absence or unavailability.
 
   `build_text_api_rewriter` is an explicit Python API opt-in. It owns masking,
   the unchanged shared `_TEXT_REWRITE_SYSTEM_PROMPT`, restoration and the same
@@ -4368,7 +4606,12 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   candidate. A generation that fills its token budget without ending on a
   configured EOS token is rejected as potentially truncated. The prompt treats
   source text as data rather than instructions; a coarse extent check rejects
-  severe collapse/expansion of long prose, without claiming semantic verification. Invented, dropped or duplicated service placeholders also reject a
+  severe collapse/expansion of long prose, without claiming semantic verification.
+  A paragraph cluster keeps its locked spans in source order, and one that opens
+  or closes the cluster still does (`_keeps_placeholder_layout`); otherwise the
+  cluster falls back to per-span rewriting, so a list marker cannot move inside
+  its line (`- Bueno et al., British Journal` -> `Bueno et al., British - of Journal`).
+  Invented, dropped or duplicated service placeholders also reject a
   local candidate. Verbatim paragraph echoes are refused before output publication,
   including for caller-supplied rewriters. `_titled_name_phrases` reads selected
   `Mr.`, `Mrs.`, `Ms.`, `Dr.` and `Prof.` phrases with capitalized name words and
@@ -4388,27 +4631,294 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   `with`. For supported actions, it detects when the same description becomes
   a separate subject or a passive participant paired with the original title.
   It recognizes selected greeting and handover aliases, and either order of
-  two determiner-led description details. `_extract_event_phases` maps
+  two determiner-led description details. `_swaps_explicit_action_roles`
+  checks reciprocal swaps of explicit job roles across two matched
+  action–object pairs. It recognizes selected affirmative active and passive
+  clauses in separate sentences or two complete clauses joined by `and`.
+  It ignores quoted or locked spans and abstains on conflicting actors for
+  the same pair. `_changes_verification_scope` detects when an explicit
+  follow-up check becomes a purpose or result in selected active and
+  passive clauses with the same actor and both propositions. It also preserves
+  the stated purpose of an inspection when the actor, inspected item, and
+  described outcome match. Matched instrument checks preserve whether an
+  outcome is asserted or intended and whether the stated condition continues.
+  In matched inspection clauses, the thing checked for stays the target.
+  Matched clauses also preserve whether a necessity qualifies a plural
+  referent or the whole claim, and whether a contingency governs a
+  resource's benefit alone or its stated importance as well. For an explicit
+  English prerequisite such as “Stable pressure is essential for safe
+  filtration,” the validator rejects swapping the two literal arguments.
+  The outcome can come first in a “For safe filtration, …” clause. In matched
+  “proper installation” or “correct installation” phrases, changing “of the
+  housing” to “on the housing” makes the component an installation site and
+  fails validation. A continuing
+  condition stays distinct from the named audience's perception of it.
+  Matched preparation and distribution clauses distinguish a stated handout
+  from preparation for that handout to the same recipients.
+  Matched mandatory checks preserve repetition for the same actor, item, and
+  stated purpose, including when the purpose moves to the beginning.
+  Matched practical-condition examples preserve awareness versus monitoring
+  and the explicit possibility of the examples.
+  An optional check explicitly limited to
+  functionality keeps that scope when the rewritten clause introduces a
+  matched claim about meeting appearance standards. Matched standards clauses
+  retain the direction between a stated requirement and meeting the standard.
+  Matched stage inspection and readiness clauses preserve the stated stage
+  manager, director, or assistant role for the same item.
+  Matched contrast clauses preserve an explicit `can still` capability when
+  the subject, lexical action, and contrasting condition match.
+  `_changes_inspection_target` preserves the difference between inspecting
+  an item for possible defects and examining those defects on the item.
+  `_changes_worker_duty_scope` distinguishes workers from employees when
+  both versions place the same explicit duty on every member of the group.
+  `_changes_documentation_reporting_scope` keeps record creation distinct
+  from reporting when the issues, recipient and surrounding condition match.
+  `_extract_event_phases` maps
   selected affirmative English clauses to a plan, attempt or completed action.
   It compares literal actor/object pairs across selected active and passive
   forms, plus a shelter/refuge pair with a matching location string. Mixed
   evidence for the same pair and unmatched clauses abstain.
+  `_changes_measurement_completion` also compares stated decisions to measure
+  against affirmative measurements using the same actor, instrument, quantity
+  type and pair of endpoints. It recognizes direct measurement and completed
+  tool use, leaving mixed or unmatched statements unresolved.
+  `_changes_dimension_action` distinguishes measuring a physical dimension
+  from recording it for a matched actor and item in selected English frames.
+  `_changes_archive_medium` recognizes a switch between explicit film and video
+  archive descriptions when each version names only one of those media.
   `_changes_influence_qualification` compares selected affirmative English
   influence clauses. The key binds the factor, first `how` effect and any
   leading `in` condition. A narrow alias binds `surface absorbency of` to
   `level of surface absorption in` for the same following object. Ambiguous
   or unmatched frames abstain, and generic unmodified `can`/indicative pairs
-  remain eligible. Selected explicit
-  approval, permission, responsibility, restriction and requirement families in
-  English and Russian must agree. `_REWRITE_CONSTRAINT_PATTERNS` retains selected
+  remain eligible. `_changes_contribution_strength` compares selected English
+  present-tense claims about maintaining, preserving, preventing or reducing
+  the same stated result. It detects a switch between `helps (to)` and a direct
+  assertion when the literal actor, verb and result match across active or
+  passive voice. A separate bounded `as they` frame binds explicitly mentioned
+  records or documents to their contribution to quality or design standards for the
+  finished product, with selected maintenance and standards aliases. For
+  `maintaining … is achieved through` phrasing it matches the same process,
+  maintenance result, and `keeping` mechanism in an active clause. For
+  `key to ensuring` phrasing, the check preserves the contribution qualifier
+  when both the factor and the intended result match. Mixed or
+  unmatched claims are left unresolved.
+  Matched `conducive to` clauses distinguish favorable conditions from
+  making a result possible and accompanying circumstances from stated causes.
+  `_changes_asserted_outcome` distinguishes a supported affirmative
+  `ensures` clause from a fronted `to ensure` purpose with the same literal
+  actor and outcome. It abstains on mixed claims and ignores quoted or locked
+  spans.
+  `_changes_instruction_collaboration` compares selected affirmative English
+  instruction frames with the same explicit recipient, providers and topic.
+  It distinguishes receiving instructions from working with the providers and
+  recognizes collaboration stated separately with the same participants.
+  `_changes_observation_attribution` distinguishes a witnessed incident from a bare
+  occurrence for selected English clauses with a matched incident and literal
+  location. It ignores quoted or locked text and allows nearby observation cues.
+  `_changes_item_processing_operation` distinguishes sorting from collection in
+  selected before and after clauses. It matches the literal actor, items and
+  temporal relation, and leaves mixed operation matches unresolved.
+  `_changes_oversight_scope` checks selected English oversight clauses with
+  the same literal subgroup and task. A team acting with an explicitly included
+  subgroup cannot become the subgroup acting alone. Mixed scopes abstain.
+  `_changes_conditional_continuation` checks optional versus asserted progress
+  for English `if` clauses with the same literal condition, actor, and work.
+  It recognizes selected `proceed`, `go ahead`, and `move forward` forms.
+  When both versions explicitly determine a duration for the same named
+  activity, the fact guard distinguishes suitability from a minimum or maximum.
+  `_changes_corrective_condition` distinguishes a discrepancy-triggered
+  correction or adjustment from the same alternatives stated unconditionally.
+  `_swaps_timing_and_means` binds fronted `before` and `by` clauses to the
+  same literal verification or preparation action. It accepts reordering
+  the clauses and rejects exchanging which action specifies timing or means.
+  `_changes_fronted_check_timing` compares fronted `when`, `while`, `before`
+  and `after` clauses for selected English verification obligations. It
+  requires the same literal actor and event. A match with multiple timings
+  on either side leaves the comparison unresolved.
+  `_changes_action_stage` distinguishes preparing from proceeding for selected
+  English clauses with the same literal actor and action. Multiple stages for
+  the same actor and action leave the comparison unresolved.
+  Transfer clauses with the same item head and activity distinguish an
+  organizational recipient such as a department from a stage of the process.
+  `_changes_step_handover_order` binds `this step` to the explicit handover of
+  the same item to the same recipient and checks the stated order, including
+  when the temporal clause opens the sentence. It leaves unmatched or mixed
+  descriptions unresolved.
+  `_changes_record_signing` distinguishes signing from completing selected
+  English records when both texts identify the same literal actor and record.
+  For archival cards, it also distinguishes a signature from a matched actor
+  writing a record card in an archival ledger.
+  `_changes_valve_operation` checks explicit opening, closing, or unspecified
+  operation of the same named valve by the same actor. Mixed descriptions
+  for that pair stay unresolved.
+  `_changes_process_evaluation` distinguishes assessing effectiveness or
+  efficacy from assessing efficiency of the same named process. It recognizes
+  selected evaluation verbs and treats `process` and `procedure` alike.
+  It also compares explicit effectiveness and efficiency claims for the same
+  named system, including possessive phrases. In selected English possessive
+  evaluation clauses such as assessing a rotor's aerodynamic efficiency,
+  it compares the criterion when both the item and technical dimension match.
+  `_changes_material_assessment` distinguishes assessing an item's extent
+  and condition from assessing the extent of damage to that item. The
+  strict residual recast preserves both attributes in a possessive form.
+  `_changes_contribution_strength` also distinguishes contributing to a
+  named outcome from ensuring or guaranteeing it in selected additive claims.
+  It distinguishes supporting or boosting efficiency from ensuring efficiency for the
+  same collaboration.
+  `_changes_tear_extent` checks explicit full-length or full-width damage
+  for the same named item and axis.
+  `_changes_temperature_role` distinguishes parenthetical range and threshold
+  labels when the temperature, units, process, and material match.
+  `_changes_edge_alignment` distinguishes aligning a placed item with another
+  object's edges from placing the item near those edges, with the same literal
+  actor, item, and reference in both texts.
+  `_changes_slot_alignment_check` distinguishes checking alignment against a
+  reference slot from measuring for curvature or tilt when the actor, part,
+  and slot match in both texts.
+  `_changes_guide_fence_surface_check` keeps explicit smoothness distinct from
+  general surface quality in matched guide fence alignment checks.
+  `_changes_venue_opening_timing` distinguishes a timing statement tied to the
+  opening of a matched venue from an explicit delay at that opening.
+  `_changes_condition_progress` checks selected English statements that say an
+  action keeps a property unchanged or improves it. It requires the same
+  literal target and property on both sides and abstains when either text
+  asserts both maintenance and improvement for that pair.
+  `_changes_physical_change_certainty` distinguishes apparent shrinkage,
+  swelling, cracking, leaking, and warping from direct assertions about the
+  same item and change. It leaves mixed evidence unresolved.
+  `_changes_incident_causality` distinguishes the context of an explicit
+  English incident from a stated cause. It compares selected incident nouns
+  and otherwise matching activities, treating a few short lexical variants
+  as equivalent for matching. It abstains when either text uses both
+  contextual and causal phrasing for the same activity.
+  `_changes_explicit_tide_condition` distinguishes low or high tide from
+  rising or falling tide when each version states one recognized condition.
+  Equivalent direction terms such as `falling`, `receding`, and `ebbing`
+  share a category. Mixed and unrecognized conditions stay unresolved.
+  `_changes_physical_condition_evidence` compares selected English `if` and
+  `when` clauses for the same literal subject and physical state. A condition
+  based on power, overheating, or leakage cannot become one based on signs
+  of that state. Mixed and unmatched conditions abstain.
+  `_changes_signing_prerequisite` preserves a confirmed good, safe, or working
+  condition before explicitly signing the same record. An endorsement does
+  not establish an explicit signature. The strict source recast can
+  rephrase selected checks beginning with `Upon` while preserving the
+  prerequisite, signer, and record.
+  `_changes_prerequisite_accounting` preserves repeat checking and the
+  requirement to account for every item before the same process resumes.
+  `_changes_battery_charge_state` distinguishes verifying that a battery is
+  charged from checking its charge level for the same literal actor and
+  battery. It leaves mixed and unmatched checks unresolved.
+  `_changes_lifting_origin` distinguishes a stated position from an
+  unspecified or different position for the same literal lifted object.
+  It leaves mixed or unmatched lifting descriptions unresolved.
+  `_changes_piano_lift_route_role` distinguishes a piano loading route
+  using a lift from a route to transport the lift. It requires explicit
+  piano-moving context on the loading side.
+  `_swaps_transport_tool_and_cargo` detects reversals of the same two
+  literal noun phrases in recognized instrument and cargo positions for
+  the same actor. It recognizes explicit use and using clauses and leaves
+  mixed assignments unresolved.
+  `_reverses_explicit_replacement` distinguishes the item removed from its
+  substitute in selected affirmative active and passive clauses. It matches
+  the literal actor, optional timing condition and the same two noun phrases,
+  with mixed assignments left unresolved.
+  `_changes_compass_bearing` binds compass directions to their
+  angles and preserves the explicit true, magnetic, or grid reference.
+  It compares a single recognized bearing per shared angle when either
+  version names a reference.
+  `_changes_gathering_location` compares fronted English locatives
+  such as `east of the library` and `in the eastern section of the library`.
+  It requires the same explicit landmark and the same participant head noun
+  in a recognizable gathering clause. `_changes_explicit_effect_strength`
+  distinguishes eliminating from reducing an effect in explicit English
+  clauses when the cause and affected property match. Both comparisons
+  leave absent, unmatched, or mixed descriptions unresolved.
+  `_changes_ventilation_energy_flow` distinguishes a building's energy
+  loss from its consumption in explicit amount clauses citing poor
+  ventilation. It recognizes selected aliases for a house.
+  `_changes_weather_planning_factor` distinguishes weather from climate
+  in explicit clauses about factors to consider. It leaves mixed factors
+  unresolved.
+  `_changes_shutdown_step_scope` distinguishes a named step that is part
+  of a pre-shutdown checklist or inventory from a step described as the
+  entire checklist or inventory.
+  `_changes_data_quality_criterion` distinguishes validity, accuracy, and
+  legitimacy when paired with reliability of the same data.
+  `_changes_cable_inspection` checks selected descriptions of flagging
+  unstable cables and keeps fraying distinct from general wear.
+  `_changes_calibration_option` distinguishes calibration from adjustment
+  when the same instrument is offered alongside repeating a reading and
+  replacing the instrument. `_changes_issue_handling` distinguishes
+  addressing an identified issue from guaranteeing its resolution.
+  The restocking checks distinguish starting, resuming, and carrying out
+  the same actor's inventory restocking. Purchase remedy checks preserve a
+  coupon in the list that also names replacement and refund.
+  Maintenance request checks keep the document type and an explicit
+  submitter. Approval timing checks preserve the stated decision factors.
+  Maintenance review checks also preserve request versus report for the
+  same planned replacement. Data priority checks and matching-sheet
+  checks preserve explicit prioritization and matching requirements.
+  Installation readiness checks distinguish safety standards from regulations
+  when either is an explicit condition of immediate installation.
+  Matched phrases also distinguish spare frames in stock or on hand from
+  spare frames in general, transport protocols from guidelines, and physical
+  from in-person announcements in an email and social media channel list.
+  In bounded phrases, the checks preserve the original monitoring cue,
+  distinguish recommendations from obligations about the same direction,
+  and distinguish handling original records from responsibility for them.
+  Mounting checks distinguish a significant gap from a noticeable one
+  and retain the gallery viewing conditions named for stability.
+  A matched stability test distinguishes the option to shake a mounted
+  label gently from a statement that the attendant shakes it.
+  Archive inspection checks preserve whether one donated atlas or multiple
+  atlases are examined, the matching-sheet requirement in a torn-page search,
+  and uncertainty about whether a torn page needs to be discarded.
+  The alignment check preserves the example qualifier in "a tool such as
+  a level". Bold step labels at sentence boundaries stay in order and keep
+  their original text. Common transitions after the label are parsed as
+  sentence openings when extracting proper names.
+  Common clause openings after bold Markdown role-list labels are excluded
+  from name extraction. A transition after an ATX heading is treated as a
+  sentence opening. Actual names in the prose body remain protected.
+  An unambiguous standalone bullet that defines an abbreviation used
+  elsewhere preserves the association between the expanded name and the
+  abbreviation.
+  Equipment checks distinguish emptying a chamber after heating or firing
+  from removing or releasing the chamber itself, and efficiency from precision when
+  both texts name the same equipment's operation and upkeep.
+  `_changes_inspection_requirement` distinguishes required inspection from
+  required absence of a defect in bounded English clauses. It matches the
+  literal subject and a shared defect, treating leaks and seepage alike.
+  Subjects with both requirements for the same defect leave that comparison
+  unresolved. `_changes_storage_inspection_scope` distinguishes inspection
+  for damage from inspection for wear before returning the same item to storage.
+  It recognizes selected English clauses with the prerequisite before or after
+  the return clause. Matched literal qualifiers distinguish dry from arid or
+  humid storage in an explicit storage example, opening from unsealing before
+  visual inspection of the received items, and efficiency from productivity
+  for the same operation. The strict residual repair restores the source term
+  inside the matched draft sentence. Selected explicit approval, permission, responsibility,
+  restriction and requirement families in English and Russian must agree.
+  `_REWRITE_CONSTRAINT_PATTERNS` retains selected
   literal cue categories: funding availability cannot replace approval, and an
   activity statement cannot become responsibility or permission without a cue
-  mismatch. `_changes_explicit_expected_action` compares sentence-initial
-  affirmative `expected to` and `required to` constructions for the same
-  definite actor and literal action. It treats `agreed upon` and
-  `agreed-upon` alike in the action and abstains on mixed cues for a matched
-  actor/action pair. A requirement elsewhere in the text cannot mask the
-  matched shift. `_constraint_texts_for_capability_frames` supplies one paired English
+  mismatch. English “core duty is”, “main duty is” and “primary duty is”
+  count as responsibility when followed by an explicit action.
+  `_changes_explicit_expected_action` compares affirmative `should`
+  or `expected to` with `must` or `required to` for the same definite actor
+  and literal action. It also handles short fronted timing phrases and
+  parenthetical clauses, including Action, Order, and Condition notes. It treats
+  `agreed upon` and `agreed-upon` alike in the action and abstains on mixed cues for a matched
+  actor/action pair. It also distinguishes advice from instructions to leave
+  or exit the same place when the actor matches. A requirement elsewhere in
+  the text cannot mask the matched shift. For a recognized pair of planned
+  contact channels, the verifier preserves both channels and their conjunction
+  when the sender and recipient match.
+  Explicit two-setting tests distinguish named low and high settings from
+  minimum and maximum on the same item and dimension.
+  `_constraint_texts_for_capability_frames` supplies one paired English
   exception: matching sentence-initial technical subjects, actors, selected
   functional-action families and bounded objects distinguish `allow`/`enable`
   capability paraphrases. Selected object aliases are local to that comparison.
@@ -4445,12 +4955,18 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   Cached next matches are rescanned after overlaps, including name suffixes;
   absent patterns are not repeatedly searched. Superlative-one filtering uses whole-number
   boundaries rather than removing a component of a compound cardinal.
+  In a supported comparison of an explicit identifier, the definite
+  substitute “the one” stays in prose. Indefinite counts are still checked.
   `_MEASUREMENT_GAP` also recognizes a hyphen before selected English duration
   units (hour/day/week/month/year), so four-week and four weeks share a quantity
   and unit in masking, occurrence, measurement and numeric-bound checks. Other
   hyphenated expressions such as 5-m are not claimed as measurements.
   Selected adjacent measurements are compared as amount/unit multisets and masked
-  whole. Registered symbols are case-sensitive; word aliases share canonical
+  whole. For a single supported English comparison of two loads, the verifier
+  can carry the first unit into a parallel second clause with a bare number.
+  It matches the amounts by the two literal locations. Restating the unit
+  requires the same stated material and preserves the multiset outside the pair.
+  Registered symbols are case-sensitive; word aliases share canonical
   units. Known slash compounds and square-unit forms are explicit; Russian
   duration adjectives retain their unit as well as their number. Numeric bounds
   incorporate the recognized unit, preventing swaps between equal values in
@@ -4496,6 +5012,45 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   ownership, implicit scope or bindings to particular items. The check closes an
   observed shared-notebook-to-per-tool-notebook acceptance without claiming full
   semantic equivalence.
+  `_changes_record_update_alternatives` compares one explicit English update
+  object per version. It rejects changing an update to the system or records
+  into an update to system records or to both objects, and the reverse.
+  Unrecognized object phrases and multiple matching updates remain unresolved.
+  `_changes_comparison_purpose` distinguishes checking whether something
+  differs from a reference from ensuring that it differs. It compares
+  explicit inspection clauses with the same inspected object, pronoun and
+  reference. Missing or mixed purposes remain unresolved.
+  `_changes_evidence_target` distinguishes confirming observations or
+  measurements from confirming an explanation or hypothesis. It compares
+  one explicit active or passive confirmation per version and requires the
+  same test, experiment or trial phrase, with “distinct” and “separate”
+  treated alike. Unmatched or multiple confirmations remain unresolved.
+  `_changes_pairwise_inspection` distinguishes comparing two physical parts
+  or two labels on trays from inspecting them individually. It also recognizes
+  two seams on a sail or sailcloth. It requires
+  matching objects and recognizes explicit checks against each other as comparisons.
+  The phrases `tray labels` and `labels on trays` share the same object.
+  Mixed or unmatched actions remain unresolved.
+  Complete straight or curly double quotes and guillemets retain their literal
+  contents in order. A different supported delimiter style can preserve the
+  same quotation.
+  `_changes_expected_report` distinguishes a literal report from findings
+  when both clauses name the same waiting role and the same report owner.
+  `_changes_report_timing` preserves whether the timing of a required action
+  refers to report availability or to receiving the report. A bounded recast
+  can rephrase an availability clause while copying the required action.
+  `_changes_repair_choice` distinguishes deciding between repair and disposal
+  from being required to perform either action. It matches the same object
+  phrase, treating `does not conform to` as `does not match`. Missing or mixed
+  modes remain unresolved.
+  `_changes_retirement_alternative` distinguishes retirement from replacement
+  or removal in a matched repair decision. Selected source recasts preserve
+  the mandatory consideration of retirement and discussions before rehearsal.
+  `_changes_safety_assessment` distinguishes determining whether a mechanism is
+  safe or needs work from determining whether the work is permissible. It
+  compares explicit clauses with the same actor and repair or adjustment terms.
+  `_changes_repair_venue` checks for a substitution between an explicit repair
+  café and repair shop when each version names one venue type.
   `_extract_explicit_signal_directions` maps selected English signal nouns and
   literal group/owner descriptions to explicit `from`/`to` directions, including
   `nod in return to`. Opposite singleton directions for the same signal and
@@ -4527,18 +5082,146 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   `build_text_api_document_rewriters` uses the same single-request Chat
   Completions transport as the passage adapter. It parses ordered JSON strings
   before protected assembly. The transport receives the original prose slots
-  and, for repair, the rejected slots. The caller supplies the full-document
+  and, for repair, the rejected slots. The adapter withholds leading bold
+  Markdown step labels and their spacing from each request. It restores them
+  from the source before assembly. The caller supplies the full-document
   reviewer and its factual and semantic acceptance policy.
   The optional sentence style flattens prose into aligned sentences for both
   calls, then rebuilds each original prose slot with its original separators.
+  Sentence generation masks quoted numeric literals. A terminal mark inside
+  one of those quotes can start a separate request slot for the following
+  sentence. The adapter verifies marker order, restores the literal from the
+  source, and rejoins those request slots with their original separators.
   Fixed-length JSON Schema and reasoning controls are explicit endpoint options.
   The CLI's Ollama backend selects these settings on a loopback endpoint and
   applies the shared fact guard to the complete result. With strict CLI
   settings, a returned unchanged prose slot vetoes publication.
   The opt-in strict residual API and CLI use the document repair callback to
-  restore locally vetoed sentences and the refinement callback to regenerate
-  verbatim retained sentences in one additional structured request. They refuse
-  remaining verbatim sentence slots and failed sentence or document fact checks.
+  repair supported claims in locally vetoed sentences or restore those
+  sentences from the source. A strict first draft can also come from an
+  unlocked-span request if each span preserves its sentence count. Strict
+  processing restores the source separators before individual checks.
+  It uses the refinement callback to regenerate
+  individually rejected sentences and copies of any unlocked source
+  sentence in one additional
+  structured request. The repair callback also restores sentences containing
+  literal name runs missing from the draft when the original prose has enough
+  context to recognize those names. The Python API accepts a `residual_fallback_model` on
+  the same endpoint for one more request when primary refinement fails or leaves
+  copied or vetoed sentences. It sends the same source slots and preserves
+  acceptable primary replacements. Individual checks run even when the draft passes the
+  whole-document check. Adding only straight or curly double quotation marks
+  or a response label such as `Original:` to a source sentence triggers
+  refinement. An entirely unchanged draft stays provisional
+  until refinement finishes.
+  Before and after residual generation, strict refinement restores a definite
+  wear condition when the preceding sentences name the same qualified item.
+  It can also restore a matched tactile inspection qualifier or an accuracy
+  versus precision claim about a scale, gauge, or meter.
+  Other matched qualifiers preserve color variegation, scientific accuracy,
+  and a photographer's action under stated lighting conditions. For a
+  matched lens fitting, the guard also distinguishes an unspecified
+  adjustment from an explicit change in angle, position, or orientation.
+  In matched engineering and safety clauses it distinguishes preserving
+  the practice from preserving its significance. It also preserves a
+  historical accuracy or precision qualifier paired with safety, and the
+  importance or necessity of accuracy or precision in matched equipment claims.
+  Other matched clauses preserve the accuracy of historical records and the
+  scope of a community's history. The guard distinguishes preventing confusion
+  from reducing it in statements about accurate labeling. For a matching
+  collection, catalog, or inventory, it preserves both the quality and access
+  claims across equivalent noun and adjective forms.
+  A matched container sizing statement preserves the named dimensions of the
+  item, including its diameter and wall thickness, and distinguishes how it
+  fits from how it aligns inside the container.
+  A matched statement about base diameter and minimum support height preserves
+  the act of measuring, including when the draft merely records the dimensions.
+  Minimum support height and lowest acceptable height for support both express
+  the height requirement.
+  It also restores an explicit `then` when a size-and-shape check moves its
+  purpose to the front while keeping the same actor, action, and purpose.
+  `_recast_retained_source_sentence` supplies a local recast for copied or vetoed
+  tracking assurances, required two-setting tests, negative conditionals,
+  explicit qualification restrictions, optional checks with two quoted field
+  names, requirements tied to a stated prevention goal,
+  selected unquoted English contractions, incident descriptions, and
+  comparisons or lifting phrases with explicit timing, assurances that a battery
+  is charged, and descriptions of a role in a relationship in a valid second
+  response. It copies
+  the bound actors, objects, settings, and tracking details. The conditional
+  changes only `does not` to `doesn't`. Contraction expansion is limited to
+  `that's not working/functioning/operating` and clause-initial `Once/After/When they've`.
+  An incident recast moves `typically`, `usually`, or `often` to the start of
+  the sentence, retaining the context clause.
+  Preparation, terrain and cost recasts keep the stated conditions, visibility,
+  or assistance while changing the surrounding wording.
+  Timing recasts change `before` to `prior to` and keep the compared parts or
+  seams, or the lifted object and its spatial origin, literal.
+  Baseline recasts move the purpose clause ahead of baseline setup.
+  For selected inspection, load simulation, and documentation sentences,
+  a fixed set of source-derived recasts preserves the action, purpose, and
+  applicable limit. The fact guard filters the alternatives, then the rewriter
+  prefers lower overlap with source word sequences of two to five words.
+  Recalibration recasts preserve the trigger list and its modal force.
+  Bounded relation recasts preserve a tool's stated purposes, the condition
+  for an availability check, and the stated order of required steps. For
+  matching labeled passages, they retain the source heading when they
+  rephrase an assurance or tracking clause. The literal repair also preserves
+  the source reference point and locality in a matched co-location claim.
+  Bounded fallbacks also preserve optional verbal checks, negative assurances,
+  and prerequisites involving both verified items after a step heading.
+  This includes a fronted location phrase that omits the reference point.
+  Matched documentation clauses retain both record clarity and verifiability,
+  the stated potential usefulness, and the action scope in the log.
+  A matched event that triggers a response sequence cannot be rewritten as
+  mere temporal succession. Its source recast keeps the triggering link and
+  the response examples.
+  Duration recasts keep the requirement and its purpose while moving a
+  sentence-initial `Throughout` phrase into the main clause.
+  Data validity recasts preserve the evaluation question and both criteria.
+  Cable inspection recasts move the recording deadline to the front and
+  retain the instability flag and inspection details.
+  Calibration decision recasts keep all three options and the replacement
+  condition. Assurance recasts retain the guaranteed result and the
+  narrower claim that the issue is identified and addressed.
+  Restocking and maintenance request recasts move timing clauses while
+  retaining the action. Approval recasts preserve the responsible actor,
+  assigned duties, and the stated factors when estimating duration.
+  Mounting recasts retain the surface and the instruction to avoid damage.
+  A matched mounting recast retains both opening and hanging a label or
+  sign and moves the viewer's ability to read it into the opening clause.
+  Matching-page recasts preserve the unavailability condition and the
+  reference used to estimate which page or sheet to look for.
+  Data-priority and matching-sheet recasts retain the named priority
+  and the matching-sheet requirement.
+  A matched data-priority repair restores the source priority and strongest
+  accuracy claim. Matched scope repairs restore the source wording for
+  installation safety, spare-frame availability, transport rules, announcement
+  channels, mounting tolerances, gallery viewing conditions, or selected
+  monitoring, direction, and record-handling claims.
+  Scope repairs require one match per affected phrase in the source and draft
+  with the same contextual anchors. The surrounding draft still has to pass
+  normal sentence and document checks.
+  Refinement applies those same literal repairs to primary and alternate
+  responses. It considers the alternate model after repairing the primary
+  response and recasts a source sentence only if it still needs refinement.
+  A missing leading bold step label can be restored before rechecking a
+  plain rewrite. A matched stability recommendation can move its test clause
+  to the beginning while preserving "should" and explicit nonmovement.
+  The torn-page recast preserves both the possibility of salvage and the
+  possibility that discarding other torn pages is required.
+  For selected mandatory comparisons tied to an imminent action, the recast
+  moves `however` after the timing clause and preserves the original obligation.
+  A supported preparation to compare two tray labels can move the stated task
+  and purpose ahead of the unchanged comparison and preparation.
+  Selected direct speech attributions change `told` to `said to` while
+  retaining the original participants and literal quotation.
+  Selected introductory setting phrases can be recast with the main clause
+  copied literally.
+  Selected `Timing is crucial;` sentences move that phrase after the original
+  mandatory action. Selected `not only … but also …` recasts preserve the
+  direct benefit and the separate contribution while changing the connective.
+  Remaining verbatim slots and failed sentence or document checks veto output.
   The dependency-light `text_roles.py` module supplies the optional
   `verify_text_rewrite_loan_roles` callback helper. A caller-owned English parser
   provides complete, exact-input dependency/POS/lemma annotations. Borrow/lend/loan
